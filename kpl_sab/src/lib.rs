@@ -3579,6 +3579,12 @@ fn is_finalized(ctx: &StableServerCtx<'_>, cid: usize) -> bool {
 /// 读档后直接看这个键就知道模组认的是哪一届赛季。
 fn diag_season(ctx: &mut StableServerCtx<'_>) {
     let mut out = String::new();
+    // 第一行先写数据包自检：认不出 18 真队时，下面所有数字都是 0/None，
+    // 先看一眼这行就能区分「赛制没跑」和「数据包没装」。
+    out.push_str(&format!(
+        "kpl_real 真队数={}（>=18 = 数据包在位）\n",
+        real_pack_team_count(ctx)
+    ));
     let by_name = cn_d1_competitions(ctx);
     out.push_str(&format!("cn_d1_competitions={:?}\n", by_name));
     match sab_comps(ctx) {
@@ -3837,6 +3843,63 @@ const FILLER_TEAM_NAMES: &[&str] = &[
 
 fn is_filler_team(name: &str) -> bool {
     FILLER_TEAM_NAMES.contains(&name)
+}
+
+// ============================ 数据包缺失自检 ============================
+// 本 mod 的队名是一份**字符串契约**：`roster_for()` 里 18 个真队名、上面 12 个
+// 挂名队名，全部由数据包 `kpl_real` 写进存档。只装 kpl_sab 时中国赛区还是原版
+// 英文队名（Phantom Worlords…），于是所有认队名的逻辑——抽签、分组、改名、
+// 摘挂名、季后赛席位——都会在第一行 `return` 静默跳过，玩家只看到「赛制没生效」，
+// 完全看不出原因（2026-11 有玩家反馈过）。
+// 所以进档时数一次能认出的真队：少于 18 就推一条新闻，直接告诉他去装数据包。
+
+/// 中国赛区里能认出的真 KPL 队数 = 装了数据包的直接证据。
+/// 判定复用 `is_real_kpl`（= `roster_for` 白名单），和后面所有逻辑同一个口径，
+/// 不会出现「自检说在、实际分组跳过」这种两套标准。
+fn real_pack_team_count(ctx: &StableServerCtx<'_>) -> usize {
+    ctx.record_ids(RecordKindV1::Team)
+        .into_iter()
+        .filter(|&t| is_real_kpl(&team_name(ctx, t)))
+        .count()
+}
+
+fn check_data_pack(ctx: &mut StableServerCtx<'_>) {
+    let n = real_pack_team_count(ctx);
+    let diag = format!("kpl_real 真队数={n}（需要 >=18；0 = 数据包未装）\n");
+    if ctx.save_get_string("kpl_diag_pack").as_deref() != Some(diag.as_str()) {
+        ctx.save_set_string("kpl_diag_pack", &diag);
+    }
+    if n >= 18 {
+        // 数据包在位。把提醒标记清掉：玩家以后要是把数据包关了，还会再提醒一次。
+        if ctx.save_get_string("pack_missing_warned").is_some() {
+            ctx.save_remove_key("pack_missing_warned");
+        }
+        return;
+    }
+    // 同一存档只提醒一次（玩家装好数据包后这条自然不再命中）。
+    if ctx.save_get_string("pack_missing_warned").is_some() {
+        return;
+    }
+    let content = "未检测到「KPL + Real LoL Teams」数据包（kpl_real）。\n\n\
+        当前中国赛区仍是原版英文队名，本 mod 的抽签、分组、改名、摘挂名、季后赛\
+        席位修正都不会生效 —— 因为它靠这 18 个中文队名认队。\n\n\
+        请在创意工坊同时启用 kpl_real（3822160023）。\n\
+        注意：队名是建档时写进存档的，**已有存档不会自动改名，需要开新档**。\n\
+        只装 kpl_sab 能改的只有 BO5/BO7 局数，不会有 S/A/B 赛制。\n\n\
+        Missing data mod \"KPL + Real LoL Teams\" (kpl_real). The S/A/B format \
+        relies on the 18 Chinese team names it provides. Enable it from the \
+        Workshop, then start a new career — team names are written at save \
+        creation, so an existing save will not pick them up.";
+    // 收件人：全部球队。不用 `player_team_id` —— 它的 player 下标语义没有实测过，
+    // 推错队玩家就看不到；而这条新闻一个存档最多推一次，推给所有队（含 AI）
+    // 的代价可以忽略，还能保证多人存档里每个玩家都收到。
+    let mut pushed = false;
+    for tid in ctx.record_ids(RecordKindV1::Team) {
+        pushed |= ctx.news_push(tid, "KPL 数据包缺失", content, "KPL");
+    }
+    if pushed {
+        ctx.save_set_string("pack_missing_warned", "1");
+    }
 }
 
 /// 抽签用的小 RNG（xorshift64*）。没有外部 rand 依赖，用系统时间 + 进程 id 播种。
@@ -5178,6 +5241,9 @@ impl StableServerExtension for KplNaming {
         // S/A/B 同级（A 组不再是「二级联赛」），赶在任何升降级判定之前。
         enforce_same_tier(ctx);
         zero_ab_prizes(ctx);
+        // 数据包自检：只装本 mod 时所有认队名的逻辑都会静默跳过，这里推一次
+        // 新闻说明原因（排在任何「认队名」的步骤之前，越早越好）。
+        check_data_pack(ctx);
         // 新档进档：本档还没开打就抽签（18 真队随机分一组/二组/三组）。
         maybe_draw_groups(ctx);
         // 显示层：读档时按当前轮次对齐「一组/二组/三组」或「S/A/B」。
@@ -5260,6 +5326,8 @@ impl StableServerExtension for KplNaming {
                     enforce_same_tier(ctx);
                     zero_ab_prizes(ctx);
                     // 每档联赛刚建好（含 6/22 夏季赛 = 转会期开始）：抽签 + push。
+                    // 先自检数据包——缺包时抽签必然跳过，让玩家知道是为什么。
+                    check_data_pack(ctx);
                     maybe_draw_groups(ctx);
                     sync_display_names(ctx);
                     make_single_rr(ctx);
@@ -6684,6 +6752,39 @@ mod tests {
         for f in [18, 59, 77, 78] {
             let p = rows.iter().position(|r| r.team == f).unwrap();
             assert!(drg_pos < p, "0-5 真队 DRG 应排在 0-0 挂名队 team={f} 前面");
+        }
+    }
+
+    /// 数据包自检的判据必须和真正的分组逻辑同一套口径：`roster_for` 白名单。
+    /// 这里是「只装 kpl_sab」场景的锁：原版英文队名一个都不能被认成真队，
+    /// 否则自检会误报「数据包在位」，玩家又回到「赛制不生效但没人告诉他」。
+    #[test]
+    fn data_pack_check_uses_roster_whitelist() {
+        // 原版 base_unpacked 的 CN/JP 四个联赛队名（实测 dump）。
+        let vanilla = [
+            "Phantom Worlords",
+            "Lucky Kings",
+            "Celestial Spartans",
+            "Ember Griffins",
+            "Solstice Oni",
+        ];
+        for n in vanilla {
+            assert!(!is_real_kpl(n), "原版队名 {n} 不该被认成 KPL 真队");
+        }
+        // 18 支真 KPL 队必须全部认得出（自检阈值 >= 18 才有意义）。
+        let real = [
+            "成都AG超玩会", "重庆狼队", "武汉eStarPro", "北京WB", "广州TTG", "佛山DRG",
+            "苏州KSG", "济南RW侠", "上海EDG.M", "南通Hero久竞", "深圳DYG", "北京JDG",
+            "杭州LGD.NBW", "上海RNG.M", "长沙TES.A", "西安WE", "深圳KLG", "桐乡情久",
+        ];
+        for n in real {
+            assert!(is_real_kpl(n), "真 KPL 队 {n} 必须被认出（否则自检阈值永远达不到）");
+        }
+        // 挂名队是凑数空壳：必须能被 `is_filler_team` 认出，但不能算进真队数，
+        // 否则「只装 kpl_sab」时 12 挂名队不在场，计数也不会 <= 0，自检失去意义。
+        assert_eq!(FILLER_TEAM_NAMES.len(), 12, "挂名队列表应为 12 支");
+        for n in FILLER_TEAM_NAMES {
+            assert!(!is_real_kpl(n), "挂名队 {n} 不能被算成真队");
         }
     }
 }
