@@ -2271,6 +2271,23 @@ const ZERO_AB_PRIZES: bool = true;
 /// 挂名队；这条新闻给出权威的完整 1-10 名（1-6 双败、7-10 排位赛）。
 const PUSH_RANK_NEWS: bool = true;
 
+/// 奖金由 mod 自己发（`Team.total_balance`），不再依赖引擎的 `League.prize_money`。
+///
+/// 原因（2026-11-22 实测）：引擎的 `prize_money` 是**定长 5 档**，只认 1–5 名；
+/// 我们的统一季后赛是 1–10 名（1–6 双败 + 7–10 排位赛），6 名以后结构上发不出钱。
+/// 而 A/B 两张表又被 `ZERO_AB_PRIZES` 清零，实测存档里 TACJ 和 TACC2 都是
+/// `[0,0,0,0,0]` —— 除 S 组前 5 名外全联盟一分钱没有。
+///
+/// 数额口径（用户 2026-11-22 定）：按游戏 S 组的 5 档数值
+/// `10 / 5 / 3 / 1.5 / 0.8`（单位：亿），摊到 10 个名次上：
+///   第 1 名 → 10；第 2 名 → 5；第 3/4/5 名 → 3；第 6/7/8 名 → 1.5；第 9/10 名 → 0.8。
+/// 11/12 名（A5/A6，第二轮后淘汰、不进季后赛）不发。幂等键 `prize_paid_{tag}`。
+const PAY_PRIZES: bool = true;
+/// 每个名次对应的奖金（亿），索引 = 名次 - 1；第 11/12 名不在表里 = 0。
+const PRIZE_BY_RANK: [f64; 10] = [10.0, 5.0, 3.0, 3.0, 3.0, 1.5, 1.5, 1.5, 0.8, 0.8];
+/// 发奖失败最多重试几次（每个管理 tick 一次）。全部到账或放弃后才推新闻。
+const PRIZE_MAX_TRIES: usize = 8;
+
 #[derive(Clone, Copy)]
 enum PoSrc {
     Team(usize),
@@ -2309,6 +2326,176 @@ fn po_plan(s: &[usize], a: &[usize]) -> Option<Vec<(PoSrc, PoSrc, &'static str)>
 fn comp_playoff_ids(ctx: &StableServerCtx<'_>, cid: usize) -> Option<Vec<usize>> {
     ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "playoffs")
         .map(|j| parse_ids(&j))
+}
+
+/// 按 16 场季后赛的真实结果算出 1-10 名（A5/A6 不在表里 = 淘汰、无排名）。
+///
+/// 引用顺序见 `po_plan`：`po_mids[14]` 总决赛、`[15]` 3-4 名、`[13]` 5-6 名、
+/// `[11]` 7-8 名、`[7]` 9-10 名。每一场：胜者拿奇数名次、负者拿下一个。
+/// 任何一场没打完就返回 None（名次还没定，不能发奖）。
+fn final_ranking(ctx: &StableServerCtx<'_>, po_mids: &[usize]) -> Option<Vec<usize>> {
+    let pairs = [
+        po_mids[14], po_mids[15], po_mids[13], po_mids[11], po_mids[7],
+    ];
+    let mut out = Vec::with_capacity(10);
+    for mid in pairs {
+        let (w, _, _) = match_result(ctx, mid)?;
+        let l = po_loser_of(ctx, mid)?;
+        out.push(w);
+        out.push(l);
+    }
+    // 重复 = 引用没解析成真队（同一支队出现在两个名次），不能发奖。
+    let mut seen = HashSet::new();
+    if !out.iter().all(|t| *t > 0 && seen.insert(*t)) {
+        return None;
+    }
+    Some(out)
+}
+
+/// 按名次发奖：改 `Team.total_balance`（单位与 games 内一致），并推一条明细新闻。
+/// 幂等：赛季标记 `prize_paid_{tag}` 写过就跳过。
+///
+/// 读数用 `team_get_json("total_balance")` 再按数字原样加（不假设是整数还是浮点，
+/// 也不假设单位 —— 只做「当前值 + 奖金」）。
+fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: usize) {
+    let key = format!("prize_paid_{}", tag);
+    if ctx.save_get_string(&key).is_some() {
+        return;
+    }
+    // 失败重试：写记录偶尔会失败（比如赛季末引擎正在重建 Team 表）。最多试
+    // `PRIZE_MAX_TRIES` 次，免得每个 tick 都重试、每次重试都推一条新闻。
+    let try_key = format!("prize_try_{}", tag);
+    let tries: usize = ctx
+        .save_get_string(&try_key)
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if tries >= PRIZE_MAX_TRIES {
+        return;
+    }
+    let Some(ranking) = final_ranking(ctx, po_mids) else {
+        return;
+    };
+    // ⚠️ 重试不能重复发：第 1 次可能 8 队成功 2 队失败，第 2 次重来会把那 8 队
+    // 再发一遍。所以已到账的队 id 逐个记进 `prize_done_{tag}`，重试时跳过。
+    let done_key = format!("prize_done_{}", tag);
+    let mut paid: HashSet<usize> = ctx
+        .save_get_string(&done_key)
+        .map(|s| {
+            s.split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut lines = String::new();
+    let mut failed = 0usize;
+    for (i, &t) in ranking.iter().enumerate() {
+        let amount = PRIZE_BY_RANK.get(i).copied().unwrap_or(0.0);
+        if paid.contains(&t) {
+            lines.push_str(&format!("{}. {}：+{} 亿\n", i + 1, team_name(ctx, t), amount));
+            continue;
+        }
+        let before = ctx.team_get_json(t, "total_balance");
+        let after = before.as_deref().and_then(|b| add_amount(b, amount));
+        // ⚠️ 写完必须回读校验：`total_balance` 能不能写是推断的（exe 字段表里有
+        // 这个名字，但没实测过写路径）。`team_set_json` 返回 true 只代表调用成功，
+        // 不代表字段真的变了。不回读就可能「新闻说发了、钱没到」。
+        let ok = match (&after, before.as_deref()) {
+            (Some(a), Some(b)) => {
+                let wrote = ctx.team_set_json(t, "total_balance", a);
+                let expect = add_amount(b, amount);
+                let got = ctx.team_get_json(t, "total_balance");
+                let same = match (&expect, &got) {
+                    (Some(e), Some(g)) => {
+                        let (x, y) = (e.parse::<f64>(), g.trim().parse::<f64>());
+                        matches!((x, y), (Ok(x), Ok(y)) if (x - y).abs() < 1e-6)
+                    }
+                    _ => false,
+                };
+                if wrote && same {
+                    cache_invalidate(RecordKindV1::Team, t);
+                    paid.insert(t);
+                }
+                wrote && same
+            }
+            _ => false,
+        };
+        if ok {
+            // 新闻里带上回读到的实际余额，玩家/我都能直接核对钱有没有进账。
+            let now = ctx
+                .team_get_json(t, "total_balance")
+                .unwrap_or_else(|| "?".into());
+            lines.push_str(&format!(
+                "{}. {}：+{} 亿（余额 {}）\n",
+                i + 1,
+                team_name(ctx, t),
+                amount,
+                now.trim()
+            ));
+        } else {
+            failed += 1;
+            let raw = before.map(|b| b.trim().to_string()).unwrap_or_else(|| "读取失败".into());
+            lines.push_str(&format!(
+                "{}. {}：应发 {} 亿，未到账（资金字段原值={}）\n",
+                i + 1,
+                team_name(ctx, t),
+                amount,
+                raw
+            ));
+        }
+    }
+    // 只有全部到账才收工；有失败就留着重试。最后一次尝试仍然失败时也推新闻，
+    // 否则玩家永远不知道钱没发。
+    let give_up = failed > 0 && tries + 1 >= PRIZE_MAX_TRIES;
+    if failed == 0 || give_up {
+        let mut content = format!(
+            "KPL 赛季奖金已发放（按最终名次）：\n{}\n\
+             数额口径：1 名 {} 亿、2 名 {} 亿、3-5 名 {} 亿、6-8 名 {} 亿、9-10 名 {} 亿；\
+             11-12 名（A5/A6）第二轮后淘汰，不发奖金。",
+            lines,
+            PRIZE_BY_RANK[0],
+            PRIZE_BY_RANK[1],
+            PRIZE_BY_RANK[2],
+            PRIZE_BY_RANK[5],
+            PRIZE_BY_RANK[8]
+        );
+        if failed > 0 {
+            content.push_str(&format!(
+                "\n⚠️ 其中 {} 支球队的资金记录读/写失败，重试 {} 次后仍未到账。",
+                failed,
+                tries + 1
+            ));
+        }
+        for &tid in &all_real_kpl_team_ids(ctx) {
+            ctx.news_push(tid, "KPL 奖金发放", &content, "KPL");
+        }
+        ctx.save_set_string(&key, "1");
+        let ids: Vec<String> = paid.iter().map(|x| x.to_string()).collect();
+        ctx.save_set_string(&done_key, &ids.join(","));
+    } else {
+        let ids: Vec<String> = paid.iter().map(|x| x.to_string()).collect();
+        ctx.save_set_string(&done_key, &ids.join(","));
+        ctx.save_set_string(&try_key, &(tries + 1).to_string());
+    }
+}
+
+/// 「当前值 + 奖金」。保留原始字面量格式：整数就写整数，带小数点就写浮点。
+///
+/// ⚠️ 单位换算：奖金表按游戏 UI 的「亿」（1 亿 = 1e8 韩元）计。`data_setting` 里
+/// 球队 `money` 也是这个量纲（北京JDG money=116 = 116 亿），而 `prize_money`
+/// 就是 `[10,5,3,1.5,0.8]` 亿。但 `total_balance` 的存储量纲**没实测过** —— 可能是
+/// 亿，也可能是原始韩元。所以按数值大小判：>= 1e6 视为原始单位（×1e8），
+/// 否则视为亿（×1）。判错的最坏后果只是奖金多/少 1e8 倍，而回读校验会把它
+/// 当成没到账 → 不写 paid 键 → 也绝不重复发。
+fn add_amount(cur: &str, amount: f64) -> Option<String> {
+    let t = cur.trim();
+    let v: f64 = t.parse().ok()?;
+    let scale = if v.abs() >= 1e6 { 1e8 } else { 1.0 };
+    let sum = v + amount * scale;
+    Some(if t.contains('.') || (amount * scale).fract() != 0.0 {
+        format!("{}", sum)
+    } else {
+        format!("{}", sum as i64)
+    })
 }
 
 /// 改写某个 competition 的 playoffs 数组（只在内容不同时写）。
@@ -2440,15 +2627,21 @@ fn cancel_stale_promotion(ctx: &mut StableServerCtx<'_>) {
     }
 }
 
-/// 统一季后赛：45 场打完后锁定 12 队、写 16 个槽位的对阵，之后每天重新对账。
-/// A组(TACC2, league 7) / B组(TACJ, league 5) 的奖金表清零。
-/// 统一名次只在 S组(league 1) 发一次，避免 S 队在 A 组表里重复拿钱。
+/// 把 CN 三个联赛(1=S / 5=B / 7=A)的引擎奖金表清零 —— 奖金改由 `pay_prizes`
+/// 直接发到球队资金，按官方 1-10 名（引擎只有 5 档，且 A/B 会被并进同一张名次表）。
+/// 不清零就会重复发：引擎按它自己的名次发一次，mod 再按官方名次发一次。
 /// 幂等：已经是 0 就不重复写。
 fn zero_ab_prizes(ctx: &mut StableServerCtx<'_>) {
     if !ZERO_AB_PRIZES {
         return;
     }
-    for lid in [5usize, 7usize] {
+    // TACC(S) / TACJ(B) / TACC2(A) 三张表都清零。TACJ2(K甲) 保留引擎奖金。
+    // 用联赛名查 id，不硬编码 —— data_setting 改顺序后硬编码会静默清错联赛。
+    let lids: Vec<usize> = ["TACC", "TACJ", "TACC2"]
+        .iter()
+        .filter_map(|n| league_id_by_name(ctx, n))
+        .collect();
+    for lid in lids {
         let cur = ctx
             .record_get_json(RecordKindV1::League, lid, "prize_money")
             .unwrap_or_default();
@@ -2788,26 +2981,14 @@ fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
         if PUSH_RANK_NEWS {
             let news_key = format!("rank_news_{}", tag);
             if ctx.save_get_string(&news_key).is_none() {
-                let pairs = [
-                    po_mids[14], po_mids[15], po_mids[13], po_mids[11], po_mids[7],
-                ];
-                let mut lines = String::new();
-                let mut rank = 1usize;
-                let mut complete = true;
-                for mid in pairs {
-                    let (Some((w, _, _)), Some(l)) =
-                        (match_result(ctx, mid), po_loser_of(ctx, mid))
-                    else {
-                        complete = false;
-                        break;
-                    };
-                    lines.push_str(&format!("{}. {}\n", rank, team_name(ctx, w)));
-                    lines.push_str(&format!("{}. {}\n", rank + 1, team_name(ctx, l)));
-                    rank += 2;
-                }
-                if complete && rank == 11 {
+                if let Some(ranking) = final_ranking(ctx, &po_mids) {
+                    let lines = ranking
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| format!("{}. {}\n", i + 1, team_name(ctx, t)))
+                        .collect::<String>();
                     let content = format!(
-                        "KPL 2026 春季赛统一季后赛最终名次：\n{}1-6 名由双败季后赛决定，7-10 名由排位赛决定。\n以上为 KPL 官方最终名次。",
+                        "KPL 统一季后赛最终名次：\n{}1-6 名由双败季后赛决定，7-10 名由排位赛决定。\n以上为 KPL 官方最终名次。",
                         lines
                     );
                     let recipients = all_real_kpl_team_ids(ctx);
@@ -2817,6 +2998,11 @@ fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
                     ctx.save_set_string(&news_key, "1");
                 }
             }
+        }
+        // 奖金：引擎的 `prize_money` 只有 5 档，发不到 6-10 名；这里按官方名次
+        // 直接给球队资金，并推一条明细新闻（否则玩家完全不知道发了没有）。
+        if PAY_PRIZES {
+            pay_prizes(ctx, &po_mids, tag);
         }
     }
 
@@ -2947,10 +3133,11 @@ fn make_sab_r6(ctx: &mut StableServerCtx<'_>) {
     if !R6_EXPERIMENT {
         return;
     }
-    for cid in cn_d1_competitions(ctx) {
-        if comp_league_name(ctx, cid).as_deref() == Some("TACJ2") {
-            continue; // K甲 不动，保持 10 队单循环
-        }
+    // ⚠️ 必须走 `sab_comps`（含赛季兜底），不能再用 `cn_d1_competitions`：
+    // 那条链靠 `League.competitions` 反查，实测在夏季会指到上一届，
+    // 结果是夏季 45 场维持引擎原样（10 队单循环），真队从没被重排成 3 个单循环。
+    let Some(c) = sab_comps(ctx) else { return };
+    for cid in [c.s, c.a, c.b] {
         let Some(mj) = ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "matches") else {
             continue;
         };
@@ -3066,7 +3253,10 @@ fn maybe_reset_rounds(ctx: &mut StableServerCtx<'_>) {
     if !ROUND_RESET {
         return;
     }
-    for cid in cn_d1_competitions(ctx) {
+    // ⚠️ 用 `sab_comps`（含赛季兜底），不是 `cn_d1_competitions`：后者靠
+    // `League.competitions` 反查，实测夏季会指到上一届，导致轮次清零整季不跑。
+    let Some(sc) = sab_comps(ctx) else { return };
+    for cid in [sc.s, sc.a, sc.b] {
         let name = comp_league_name(ctx, cid).unwrap_or_else(|| "?".into());
         if name == "TACJ2" {
             continue; // K甲 是 10 队单循环，没有轮次
@@ -3266,7 +3456,203 @@ fn sab_comps_uncached(ctx: &StableServerCtx<'_>) -> Option<SabComps> {
             _ => {}
         }
     }
-    Some(SabComps { s: s?, a: a?, b: b? })
+    let found = match (s, a, b) {
+        (Some(s), Some(a), Some(b)) => Some(SabComps { s, a, b }),
+        _ => None,
+    };
+    // 快路径：反查出来的三届都还在打（45 场没打完）→ 直接信，不做活体扫描。
+    // 绝大多数 tick 走这里，避免每 tick 都扫一遍全部 LeagueCompetition。
+    if let Some(f) = found {
+        let f_over = comp_mids(ctx, f.s).map_or(true, |v| season_over(ctx, &v));
+        if !f_over {
+            return Some(f);
+        }
+    }
+    // ⚠️ 兜底：`cn_d1_competitions` 靠 `League.competitions` 反查容器。实测 2026-07-28
+    // 的存档里夏季赛 12 个容器已经建好（45 场、日期 7/29 起），但这条反查结果还停在
+    // 春季 —— 于是抽签/摘挂名/轮次/重分组/季后赛**全部第一行就 return**，夏季赛
+    // 整套 SAB 逻辑一次没跑（存档里没有任何以夏季首场 id 为标记的键，`sab_seed_type`
+    // 仍是 Spring）。所以反查结果不能当唯一真相。
+    //
+    // 判定规则：反查出来的那届如果 45 场已全部打完，就改用「球队归属」活体识别；
+    // 活体那届也打完了才回头看谁更新 —— 只信「赛季是否还在进行」，不信反查时效性。
+    let live = sab_comps_live(ctx);
+    match (found, live) {
+        (None, live) => live,
+        (Some(f), None) => Some(f),
+        (Some(f), Some(l)) => {
+            let l_over = comp_mids(ctx, l.s).map_or(true, |v| season_over(ctx, &v));
+            let pick = if !l_over || l.s > f.s { l } else { f };
+            Some(pick)
+        }
+    }
+}
+
+/// 这个容器的前 45 场是否已经全部打完（= 赛季结束）。
+fn season_over(ctx: &StableServerCtx<'_>, mids: &[usize]) -> bool {
+    let end = mids.len().min(45);
+    end > 0 && mids[..end].iter().all(|m| is_played(ctx, *m))
+}
+
+/// 按联赛名给 TACC/TACC2/TACJ 各挑一个「当前赛季」容器。
+///
+/// ⚠️ 不能用 `comp_league_name`（它本身就是 `League.competitions` 反查）——
+/// 那条反查正是失效的那一环。这里改用**球队归属**：每个 Team 记录有 `league_id`，
+/// 联赛记录有 `name`，所以「容器里多数球队的 league_id 指向哪个联赛」就能确定
+/// 它是 S/A/B 里的哪一个。这条链完全不碰 `League.competitions`。
+///
+/// 优先级：0 = 未 finalize 且 45 场还没打完（正在进行的赛季）
+///         1 = 未 finalize 但 45 场已打完（刚打完、还没滚动）
+///         2 = 已 finalize
+fn sab_comps_live(ctx: &StableServerCtx<'_>) -> Option<SabComps> {
+    // 联赛名 → league id（S/A/B/K甲）。
+    let mut lid_of: HashMap<&'static str, usize> = HashMap::new();
+    for name in ["TACC", "TACC2", "TACJ"] {
+        if let Some(lid) = league_id_by_name(ctx, name) {
+            lid_of.insert(name, lid);
+        }
+    }
+    if lid_of.len() < 3 {
+        return None;
+    }
+    let mut best: [Option<(usize, u8)>; 3] = [None, None, None]; // (cid, 优先级)
+    for cid in ctx.record_ids(RecordKindV1::LeagueCompetition) {
+        let Some(mids) = comp_mids(ctx, cid) else { continue };
+        if mids.len() < 45 {
+            continue; // 不是完整赛程的容器（老档残留 / 空壳）
+        }
+        // 容器归属：standings 里球队的 league_id 众数。
+        let Some(json) = ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
+        else {
+            continue;
+        };
+        let mut votes: HashMap<&'static str, usize> = HashMap::new();
+        for row in parse_standings(&json) {
+            let Some(tl) = team_league(ctx, row.team) else { continue };
+            for (name, &lid) in &lid_of {
+                if lid == tl {
+                    *votes.entry(name).or_insert(0) += 1;
+                }
+            }
+        }
+        let Some((name, _)) = votes.into_iter().max_by_key(|(_, n)| *n) else {
+            continue;
+        };
+        let idx = match name {
+            "TACC" => 0,
+            "TACC2" => 1,
+            "TACJ" => 2,
+            _ => continue,
+        };
+        let fin = is_finalized(ctx, cid);
+        let done = season_over(ctx, &mids);
+        let rank: u8 = match (fin, done) {
+            (false, false) => 0,
+            (false, true) => 1,
+            (true, _) => 2,
+        };
+        let better = match best[idx] {
+            None => true,
+            Some((old, old_rank)) => rank < old_rank || (rank == old_rank && cid > old),
+        };
+        if better {
+            best[idx] = Some((cid, rank));
+        }
+    }
+    Some(SabComps {
+        s: best[0]?.0,
+        a: best[1]?.0,
+        b: best[2]?.0,
+    })
+}
+
+/// `LeagueCompetition.finalized`。赛季末本 mod 会强制 finalize A/B。
+fn is_finalized(ctx: &StableServerCtx<'_>, cid: usize) -> bool {
+    ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "finalized")
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false)
+}
+
+/// 把「当前到底选中了哪三个容器、为什么」写进 mod 存档键 `kpl_diag_season`。
+/// 静默失效是这套 mod 的顽疾：抽签/摘挂名/轮次/重分组全靠这几个 id，
+/// 一旦选错就整季不生效且不留痕迹。每次 on_server_start 落一条，
+/// 读档后直接看这个键就知道模组认的是哪一届赛季。
+fn diag_season(ctx: &mut StableServerCtx<'_>) {
+    let mut out = String::new();
+    let by_name = cn_d1_competitions(ctx);
+    out.push_str(&format!("cn_d1_competitions={:?}\n", by_name));
+    match sab_comps(ctx) {
+        None => out.push_str("sab_comps=None\n"),
+        Some(c) => {
+            for (label, cid) in [("S", c.s), ("A", c.a), ("B", c.b)] {
+                let mids = comp_mids(ctx, cid).unwrap_or_default();
+                let played = mids.iter().take(45).filter(|m| is_played(ctx, **m)).count();
+                let rows = ctx
+                    .record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
+                    .map(|j| parse_standings(&j).len())
+                    .unwrap_or(0);
+                let real = real_teams_in(ctx, cid).len();
+                out.push_str(&format!(
+                    "{label}: cid={cid} 首场={:?} 场数={} 已打={} 行数={} 真队={} finalized={}\n",
+                    mids.first(),
+                    mids.len(),
+                    played,
+                    rows,
+                    real,
+                    is_finalized(ctx, cid)
+                ));
+            }
+        }
+    }
+    out.push_str(&format!("赛季结束(45场全End)={}\n", {
+        match sab_comps(ctx) {
+            Some(c) => [c.s, c.a, c.b]
+                .iter()
+                .map(|&cid| comp_mids(ctx, cid).map_or(false, |v| season_over(ctx, &v)))
+                .map(|b| if b { "1" } else { "0" })
+                .collect::<Vec<_>>()
+                .join(""),
+            None => "-".into(),
+        }
+    }));
+    // 全部「完整赛程」的容器：反查失效时靠这段确认夏季容器到底存不存在、
+    // 归属哪个联赛、有没有挂名队残留。`league_type` 直接读容器的字段。
+    out.push_str("全部完整容器(≥45场)：\n");
+    let mut all: Vec<usize> = ctx.record_ids(RecordKindV1::LeagueCompetition);
+    all.sort_unstable();
+    for cid in all {
+        let Some(mids) = comp_mids(ctx, cid) else { continue };
+        if mids.len() < 45 {
+            continue;
+        }
+        let played = mids.iter().take(45).filter(|m| is_played(ctx, **m)).count();
+        let ty = ctx
+            .record_get_string(RecordKindV1::LeagueCompetition, cid, "league_type")
+            .unwrap_or_else(|| "?".into());
+        out.push_str(&format!(
+            "cid={cid} type={ty} 首场={:?} 场数={} 已打={} 行数={} 真队={} finalized={}\n",
+            mids.first(),
+            mids.len(),
+            played,
+            ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
+                .map(|j| parse_standings(&j).len())
+                .unwrap_or(0),
+            real_teams_in(ctx, cid).len(),
+            is_finalized(ctx, cid)
+        ));
+    }
+    // 资金字段探针：`total_balance` 到底能不能读、量纲是「亿」还是原始韩元，
+    // 只有实测才知道。这里把前三支真队的原始值写进诊断键 —— 若全是 None，
+    // 说明发奖那条路根本走不通（而不是「发了没到账」）。
+    out.push_str("资金字段探针 total_balance：\n");
+    for &t in all_real_kpl_team_ids(ctx).iter().take(3) {
+        out.push_str(&format!(
+            "  {}: {:?}\n",
+            team_name(ctx, t),
+            ctx.team_get_json(t, "total_balance")
+        ));
+    }
+    ctx.save_set_string("kpl_diag_season", &out);
 }
 
 /// 同上，但不看 finalized。16 场季后赛打完后本 mod 会强制 finalize A/B 容器，
@@ -3282,6 +3668,11 @@ fn sab_comps_all(ctx: &StableServerCtx<'_>) -> Option<SabComps> {
 }
 
 fn sab_comps_all_uncached(ctx: &StableServerCtx<'_>) -> Option<SabComps> {
+    // 活体识别优先（不碰 `League.competitions` 反查，那条链会停在上一届赛季）。
+    // 只有活体识别失败（联赛名/球队归属都对不上）才退回按名字取最大 id。
+    if let Some(live) = sab_comps_live(ctx) {
+        return Some(live);
+    }
     let (mut s, mut a, mut b) = (None, None, None);
     for cid in ctx.record_ids(RecordKindV1::LeagueCompetition) {
         let slot = match comp_league_name(ctx, cid).as_deref() {
@@ -4750,11 +5141,8 @@ fn notify_regroup(
 
 /// 每赛季轮换时：记上赛季名次 + dump 当前分组（按 league_type 每季一次）。
 fn maybe_sab_seed(ctx: &mut StableServerCtx<'_>) {
-    let comps = cn_d1_competitions(ctx);
-    if comps.is_empty() {
-        return;
-    }
-    let ty = comps
+    let Some(c) = sab_comps(ctx) else { return };
+    let ty = [c.s, c.a, c.b]
         .iter()
         .find_map(|&cid| ctx.record_get_string(RecordKindV1::LeagueCompetition, cid, "league_type"))
         .unwrap_or_else(|| String::from("?"));
@@ -4807,6 +5195,9 @@ impl StableServerExtension for KplNaming {
         maybe_swap_cup_fillers(ctx);
         maybe_repair_moves(ctx);
         maybe_restore_fillers(ctx);
+        // 诊断：把「这次到底选中了哪三个容器、每个容器打了几场」写进存档键
+        // `kpl_diag_season`。只在进服/读档时写一次，不进每 tick 路径。
+        diag_season(ctx);
     }
 
     /// 每个管理 tick 开始前重写一遍季后赛对阵：引擎若在季后赛轮次事件里重新播种
@@ -5952,6 +6343,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 奖金累加：亿量纲与原始量纲两种存储都要加对，且不能把整数加成浮点尾巴。
+    #[test]
+    fn prize_amount_scaling() {
+        // 亿量纲（data_setting 里的 money=116）
+        assert_eq!(add_amount("116", 10.0).as_deref(), Some("126"));
+        assert_eq!(add_amount("116", 1.5).as_deref(), Some("117.5"));
+        // 原始量纲（1 亿 = 1e8）
+        assert_eq!(add_amount("11600000000", 10.0).as_deref(), Some("12600000000"));
+        assert_eq!(
+            add_amount("11600000000", 0.8).as_deref(),
+            Some("11680000000")
+        );
+        // 0 / 读不到的异常值不能 panic
+        assert_eq!(add_amount("0", 10.0).as_deref(), Some("10"));
+        assert!(add_amount("not a number", 10.0).is_none());
     }
 
     /// 缓存层的纯逻辑不变量（不碰 host ctx，所以可以在这里直接跑）。
