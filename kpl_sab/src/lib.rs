@@ -3698,6 +3698,37 @@ fn clip_chars(s: &str, cap: usize) -> String {
     }
 }
 
+/// 哪一场杯赛的哪一场对阵：`#match 待定 vs 待定` / `#match A 3:1 B`。
+///
+/// 淘汰赛槽位在抽签/晋级之前可能是 `{"WinnerOf":N}` / `{"LoserOf":N}`，那类引用
+/// 里的数字是**比赛 id**，不是队 id —— 必须能区分，否则会把 `WinnerOf 1260` 印成
+/// 「队伍 1260」。这与 `po_team` 的判断口径一致（只认 `Normal`）。
+fn cup_match_line(ctx: &StableServerCtx<'_>, mid: usize) -> String {
+    // 返回 (team id, 原始 JSON)
+    let side = |field: &str| -> (Option<usize>, String) {
+        let j = match_side(ctx, mid, field).unwrap_or_default();
+        let id = j.find("\"Normal\"").and_then(|p| parse_ids(&j[p..]).first().copied());
+        (id, j)
+    };
+    let (a, aj) = side("team1");
+    let (b, bj) = side("team2");
+    let label = |id: Option<usize>, raw: &str| match id {
+        Some(t) => team_name(ctx, t),
+        None if raw.is_empty() => "空".to_string(),
+        None => format!("待定({})", clip_chars(raw, 40)),
+    };
+    let date = match_date(ctx, mid);
+    let day = if date.len() >= 10 { &date[..10] } else { &date };
+    match match_result(ctx, mid) {
+        Some((_, s1, s2)) => format!(
+            "#{mid} {day} {} {s1}:{s2} {}",
+            label(a, &aj),
+            label(b, &bj)
+        ),
+        None => format!("#{mid} {day} {} vs {}（未打）", label(a, &aj), label(b, &bj)),
+    }
+}
+
 /// 探测一条记录上哪些字段名能读到。返回值按输入顺序排列，读不到的写 `None`。
 fn cup_probe_fields(ctx: &StableServerCtx<'_>, kind: RecordKindV1, id: usize, names: &[&str]) -> String {
     let mut out = String::new();
@@ -3793,8 +3824,84 @@ fn dump_cups(ctx: &mut StableServerCtx<'_>) {
             cid,
             &c_fields,
         ));
+        // 小组赛 / 淘汰赛每一场的真实对阵与比分。
+        //
+        // 只写 id 列表是不够的：要还原「谁是第几名」必须知道每场谁打谁、谁赢。
+        // 记录里只有 `group_matches` / `tournament_matches` 两个 id 数组，
+        // 具体对阵在 Match 记录上（本 mod 读 Match 一直是通的）。
+        for (label, field) in [
+            ("小组赛", "group_matches"),
+            ("淘汰赛", "tournament_matches"),
+        ] {
+            let Some(mj) = ctx.record_get_json(RecordKindV1::TournamentCompetition, cid, field)
+            else {
+                continue;
+            };
+            let mids = parse_ids(&mj);
+            out.push_str(&format!("  [{label}] {} 场：\n", mids.len()));
+            for mid in mids {
+                out.push_str(&format!("    {}\n", cup_match_line(ctx, mid)));
+                if out.len() > CUPS_FILE_CAP {
+                    break;
+                }
+            }
+        }
         if out.len() > CUPS_FILE_CAP {
             out.push_str("\n…（达到文件上限，后续杯赛未写入）\n");
+            break;
+        }
+    }
+
+    // ---- 每个联赛容器的 standings + playoffs ----
+    //
+    // 做「全球年总积分榜」要先知道其它 5 个赛区的名次从哪来。引擎给每个
+    // LeagueCompetition 写 standings（胜/负/比分）和 playoffs（8 个槽位），
+    // 但**槽位顺序属于引擎内部约定**，没实测过不能猜（猜错就是整套名次错位，
+    // 而且不会报错）。这里把槽位原样打出来，并给出每场的双方与比分。
+    out.push_str("\n===== LeagueCompetition（standings + playoffs）=====\n");
+    let mut lcids = ctx.record_ids(RecordKindV1::LeagueCompetition);
+    lcids.sort_unstable();
+    for cid in lcids {
+        let league = comp_league_name(ctx, cid).unwrap_or_else(|| "?".into());
+        let ty = ctx
+            .record_get_string(RecordKindV1::LeagueCompetition, cid, "league_type")
+            .unwrap_or_else(|| "?".into());
+        let fin = is_finalized(ctx, cid);
+        let rows = ctx
+            .record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
+            .map(|j| parse_standings(&j))
+            .unwrap_or_default();
+        let mids = comp_mids(ctx, cid).unwrap_or_default();
+        let played = mids.iter().filter(|&&m| is_played(ctx, m)).count();
+        out.push_str(&format!(
+            "\n-- LeagueCompetition {cid} [{league}] type={ty} finalized={fin} 常规赛 {played}/{} --\n",
+            mids.len()
+        ));
+        for (i, r) in rows.iter().enumerate() {
+            out.push_str(&format!(
+                "  #{:<2} {} ({}) {}-{}  set {}-{}\n",
+                i + 1,
+                team_name(ctx, r.team),
+                r.team,
+                r.win,
+                r.lose,
+                r.set_win,
+                r.set_lose
+            ));
+        }
+        let Some(poj) =
+            ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "playoffs")
+        else {
+            out.push_str("  playoffs: <读不到>\n");
+            continue;
+        };
+        let poms = parse_ids(&poj);
+        out.push_str(&format!("  季后赛槽位 {} 个：\n", poms.len()));
+        for (slot, mid) in poms.into_iter().enumerate() {
+            out.push_str(&format!("    slot{slot}: {}\n", cup_match_line(ctx, mid)));
+        }
+        if out.len() > CUPS_FILE_CAP {
+            out.push_str("\n…（达到文件上限，后续联赛未写入）\n");
             break;
         }
     }
