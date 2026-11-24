@@ -3661,6 +3661,228 @@ fn diag_season(ctx: &mut StableServerCtx<'_>) {
     ctx.save_set_string("kpl_diag_season", &out);
 }
 
+// ======================== 杯赛诊断（纯只读，不碰任何比赛逻辑） ========================
+//
+// 背景（2026-11-23 的教训）：想按「大师赛/挑战者杯名次」做年总积分，就必须拿到
+// 杯赛的真实结果。可**按 record 字段名去字面搜存档是无效方法** ——
+// `team_seeds` / `group_matches` / `tournament_matches` / `matches` / `standings`
+// / `team1` 这些字符串在 139MB 解压存档里出现 **0 次**，而杯赛明明存在
+// （玩家截图里大师赛对阵清清楚楚）。那条路会得出「数据不存在」的错误结论。
+//
+// 唯一可靠的读法是走引擎自己的记录接口：`record_get_json(TournamentCompetition, …)`。
+// `maybe_swap_cup_fillers` 已经这么读了 `team_seeds` / `group_matches` / `finalized`，
+// 说明这条通道存在。这里把能读到的**全部字段**原样落成文件，用来回答：
+//   1. 每个杯赛记录里到底有哪些字段（按候选名逐个探测，能读到的才写）；
+//   2. 大师赛/挑战者杯的参赛队与最终名次（`statistics` / `groups` 的结构）；
+//   3. 抽签表里 team_id 到队名的映射（拿到 id 就能算出谁是第几名）。
+//
+// ⚠️ 纯诊断：只 `record_get_json`，不写任何记录、不发新闻、不影响判定。
+// 与 1.2.1 删掉的 dump 不同，这里不在每 tick 路径上跑：只在读档时跑一次，
+// 之后仅当「有比赛打完 / 赛季滚动」且杯赛签名变化时重跑（见 `maybe_dump_cups`）。
+const DUMP_CUPS: bool = true;
+/// 诊断文件路径。玩家自己本机跑，写桌面和旧版 dump 一致，方便直接打开。
+const CUPS_DUMP_PATH: &str = "C:/Users/Y/Desktop/kpl_sab_cups.txt";
+/// 单份 JSON 片段截断长度：`groups` / `statistics` 可能很长，截断只影响可读性。
+const CUPS_JSON_CAP: usize = 6000;
+/// 整份文件上限，防止某份存档写出几十 MB。
+const CUPS_FILE_CAP: usize = 900_000;
+
+/// 按字符边界截断（`truncate` 落在 UTF-8 中间会 panic）。
+fn clip_chars(s: &str, cap: usize) -> String {
+    if s.len() <= cap {
+        return s.to_string();
+    }
+    match s.char_indices().map(|(i, _)| i).take(cap + 1).last() {
+        Some(i) => format!("{}…（截断，共 {} 字节）", &s[..i.min(s.len())], s.len()),
+        None => s.to_string(),
+    }
+}
+
+/// 探测一条记录上哪些字段名能读到。返回值按输入顺序排列，读不到的写 `None`。
+fn cup_probe_fields(ctx: &StableServerCtx<'_>, kind: RecordKindV1, id: usize, names: &[&str]) -> String {
+    let mut out = String::new();
+    for n in names {
+        let got = ctx.record_get_json(kind, id, n);
+        match got {
+            None => out.push_str(&format!("  {n}: <读不到>\n")),
+            Some(j) => out.push_str(&format!("  {n}: {}\n", clip_chars(&j, CUPS_JSON_CAP))),
+        }
+    }
+    out
+}
+
+/// 把杯赛记录整份 dump 到桌面文件。纯只读；失败时把原因写进 `kpl_diag_cups` 存档键。
+fn dump_cups(ctx: &mut StableServerCtx<'_>) {
+    if !DUMP_CUPS {
+        return;
+    }
+    let mut out = String::new();
+    out.push_str("=== TFM2 KPL 杯赛诊断（纯只读）===\n");
+
+    // 记录表规模：先确认这些 kind 在服务器上下文里到底有没有数据。
+    let kinds: [(&str, RecordKindV1); 5] = [
+        ("Tournament", RecordKindV1::Tournament),
+        ("TournamentCompetition", RecordKindV1::TournamentCompetition),
+        ("LeagueCompetition", RecordKindV1::LeagueCompetition),
+        ("Match", RecordKindV1::Match),
+        ("Team", RecordKindV1::Team),
+    ];
+    for (label, kind) in kinds {
+        out.push_str(&format!("{label} 记录数 = {}\n", ctx.record_ids(kind).len()));
+    }
+
+    // ---- Tournament：赛事定义（类型/名称/年份等） ----
+    let mut tids = ctx.record_ids(RecordKindV1::Tournament);
+    tids.sort_unstable();
+    out.push_str(&format!("\n===== Tournament（{} 条）=====\n", tids.len()));
+    let t_fields = [
+        "name",
+        "full_name",
+        "type",
+        "kind",
+        "year",
+        "region_id",
+        "prize_money",
+        "competitions",
+    ];
+    for tid in tids {
+        out.push_str(&format!("\n-- Tournament {tid} --\n"));
+        out.push_str(&cup_probe_fields(ctx, RecordKindV1::Tournament, tid, &t_fields));
+        if out.len() > CUPS_FILE_CAP {
+            break;
+        }
+    }
+
+    // ---- TournamentCompetition：一届杯赛（参赛队/小组/淘汰赛/结果） ----
+    let mut cids = ctx.record_ids(RecordKindV1::TournamentCompetition);
+    cids.sort_unstable();
+    out.push_str(&format!(
+        "\n===== TournamentCompetition（{} 条）=====\n",
+        cids.len()
+    ));
+    let c_fields = [
+        "name",
+        "full_name",
+        "tournament_id",
+        "type",
+        "year",
+        "region_id",
+        "finalized",
+        "team_seeds",
+        "groups",
+        "statistics",
+        "group_matches",
+        "tournament_matches",
+        "matches",
+        "standings",
+        "winner",
+        "runner_up",
+        "ranked_team_ids",
+        "prize_money",
+    ];
+    for cid in cids {
+        out.push_str(&format!("\n-- TournamentCompetition {cid} --\n"));
+        // 整份记录（`""` = 整条）先来一份，字段名探测再补细节。
+        match ctx.record_get_json(RecordKindV1::TournamentCompetition, cid, "") {
+            Some(j) => out.push_str(&format!("整条: {}\n", clip_chars(&j, CUPS_JSON_CAP))),
+            None => out.push_str("整条: <读不到>\n"),
+        }
+        out.push_str(&cup_probe_fields(
+            ctx,
+            RecordKindV1::TournamentCompetition,
+            cid,
+            &c_fields,
+        ));
+        if out.len() > CUPS_FILE_CAP {
+            out.push_str("\n…（达到文件上限，后续杯赛未写入）\n");
+            break;
+        }
+    }
+
+    // ---- team id → 队名映射：分析名次时不用再回头翻存档 ----
+    out.push_str("\n===== 队名映射（id → 名称 / 联赛 / 赛区）=====\n");
+    let mut teams = ctx.record_ids(RecordKindV1::Team);
+    teams.sort_unstable();
+    for t in teams {
+        let league = team_league(ctx, t)
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| "?".into());
+        out.push_str(&format!(
+            "{t}\t{}\tleague={league}\n",
+            team_name(ctx, t)
+        ));
+        if out.len() > CUPS_FILE_CAP {
+            out.push_str("…（队名映射被截断）\n");
+            break;
+        }
+    }
+
+    write_cup_dump(ctx, &out);
+}
+
+/// 杯赛状态的**便宜签名**：只数「每个杯赛 finalize 了没 + 打了几场」，
+/// 不读 `groups` / `statistics` 那种大 JSON。用来判断要不要重新 dump。
+///
+/// 为什么需要它：大师赛 5 月底才开打、6 月底才出结果，而玩家通常是赛季中间读档
+/// 进游戏的。只在 `on_server_start` dump 一次，拿到的很可能是「还没抽签」的空记录，
+/// 那份文件不能回答「谁进了大师赛前几名」。所以每次有 MatchFinished / SeasonRollover
+/// 时比一次签名，一旦杯赛状态变了就重新落盘。
+fn cup_signature(ctx: &StableServerCtx<'_>) -> String {
+    let mut cids = ctx.record_ids(RecordKindV1::TournamentCompetition);
+    cids.sort_unstable();
+    let mut s = String::new();
+    for cid in cids {
+        let fin = ctx
+            .record_get_json(RecordKindV1::TournamentCompetition, cid, "finalized")
+            .unwrap_or_default();
+        let mut played = 0usize;
+        let mut total = 0usize;
+        for field in ["group_matches", "tournament_matches"] {
+            if let Some(j) =
+                ctx.record_get_json(RecordKindV1::TournamentCompetition, cid, field)
+            {
+                let ids = parse_ids(&j);
+                total += ids.len();
+                played += ids.iter().filter(|&&m| is_played(ctx, m)).count();
+            }
+        }
+        s.push_str(&format!("{cid}:{fin}:{played}/{total};"));
+    }
+    s
+}
+
+/// tick 路径上的调用点：签名变了才重新 dump。
+fn maybe_dump_cups(ctx: &mut StableServerCtx<'_>) {
+    if !DUMP_CUPS {
+        return;
+    }
+    let sig = cup_signature(ctx);
+    if ctx.save_get_string("kpl_diag_cups_sig").as_deref() == Some(sig.as_str()) {
+        return;
+    }
+    dump_cups(ctx);
+    ctx.save_set_string("kpl_diag_cups_sig", &sig);
+}
+
+/// 落盘并把结果写进存档键 `kpl_diag_cups`。
+///
+/// 写文件失败时**必须**留下痕迹：这段诊断的唯一价值就是「看一眼就知道杯赛长啥样」，
+/// 要是它自己静默失败（路径不可写、沙箱拦截），看文件的人只会以为「杯赛没数据」，
+/// 那又回到 11-23 那个错误结论上去了。所以成功/失败都落一条存档键。
+fn write_cup_dump(ctx: &mut StableServerCtx<'_>, out: &str) {
+    let msg = match std::fs::write(CUPS_DUMP_PATH, out.as_bytes()) {
+        Ok(()) => format!(
+            "ok path={CUPS_DUMP_PATH} bytes={} tournaments={} cups={}\n",
+            out.len(),
+            // 用同一套口径再数一遍（会命中 tick 缓存，不额外开销）。
+            ctx.record_ids(RecordKindV1::Tournament).len(),
+            ctx.record_ids(RecordKindV1::TournamentCompetition).len()
+        ),
+        Err(e) => format!("写文件失败 path={CUPS_DUMP_PATH} err={e}\n"),
+    };
+    ctx.save_set_string("kpl_diag_cups", &msg);
+}
+
 /// 同上，但不看 finalized。16 场季后赛打完后本 mod 会强制 finalize A/B 容器，
 /// 之后 `cn_d1_competitions`（只收未 finalize 的）里就没有 A/B 了，
 /// `sab_comps` 随即返回 None。同名的只取 id 最大的（最新一届）。
@@ -5264,6 +5486,10 @@ impl StableServerExtension for KplNaming {
         // 诊断：把「这次到底选中了哪三个容器、每个容器打了几场」写进存档键
         // `kpl_diag_season`。只在进服/读档时写一次，不进每 tick 路径。
         diag_season(ctx);
+        // 诊断：杯赛（大师赛/挑战者杯）记录全量 dump 到桌面文件。
+        // 按字段名搜存档是无效方法（实测 0 次命中），只有走记录接口才读得到。
+        // 这里先写一份（带签名），之后每 tick 由 maybe_dump_cups 在杯赛状态变化时重写。
+        maybe_dump_cups(ctx);
     }
 
     /// 每个管理 tick 开始前重写一遍季后赛对阵：引擎若在季后赛轮次事件里重新播种
@@ -5300,13 +5526,14 @@ impl StableServerExtension for KplNaming {
         // 「打完」缓存就必须整体作废。批内先全部丢掉、之后重新取——一次
         // after_management_tick 里通常只有 0~2 个事件，代价可以忽略。
         let events = ctx.management_events_after(cursor);
-        if events.iter().any(|ev| {
+        let cup_may_have_moved = events.iter().any(|ev| {
             matches!(
                 ev.kind,
                 Some(ManagementEventKindV1::MatchFinished)
                     | Some(ManagementEventKindV1::SeasonRollover)
             )
-        }) {
+        });
+        if cup_may_have_moved {
             played_cache_reset();
         }
         cache_clear();
@@ -5357,6 +5584,13 @@ impl StableServerExtension for KplNaming {
         }
         if need_rename {
             rename_cn_all(ctx);
+        }
+        // 诊断：杯赛（大师赛/挑战者杯）状态变化时重写桌面文件。
+        // 只挂在这一批里真有 MatchFinished / SeasonRollover 的时候 —— 杯赛
+        // 记录不在 tick 缓存里，每 tick 扫描会平白多出几十次 FFI；
+        // 而杯赛状态只可能随这两类事件变化。
+        if cup_may_have_moved {
+            maybe_dump_cups(ctx);
         }
         CURSOR.store(nc, Ordering::SeqCst);
     }
@@ -6701,6 +6935,24 @@ mod tests {
         // 隔开足够久 = 用户真的又点了一次。
         assert!(po_press_is_new(100, 100 + PO_PRESS_FRAMES));
         assert!(po_press_is_new(100, 400));
+    }
+
+    /// 杯赛诊断的截断必须按**字符**边界切：`groups` / `statistics` 里全是中文
+    /// 队名和 emoji 一样的全角符号，按字节切会 panic（`&s[..n]` 落在 UTF-8
+    /// 中间），一 panic 整个诊断函数就炸在 tick 里。这里用「多字节字符恰好
+    /// 跨过上限」的字符串钉住行为。
+    #[test]
+    fn cup_dump_clip_respects_char_boundary() {
+        // 每个汉字 3 字节；cap=4 会落在第 2 个字中间。
+        let s = "成都AG超玩会";
+        let got = clip_chars(s, 4);
+        assert!(got.starts_with("成都"), "截断后必须仍是合法 UTF-8：{got}");
+        // 不超上限时原样返回，不追加省略号。
+        assert_eq!(clip_chars("abc", 10), "abc");
+        assert_eq!(clip_chars("", 0), "");
+        // 超上限时必须带上「截断」提示 —— 否则读文件的人会把残缺 JSON
+        // 当成「引擎字段本来就长这样」。
+        assert!(got.contains("截断"), "截断必须留痕：{got}");
     }
 
     /// 挂名队不许靠「0 胜」混进前 6（2026-11-01 实测的脏数据当夹具）。
