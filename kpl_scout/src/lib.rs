@@ -10,8 +10,8 @@
 //! Pure client-side stable-ABI mod: builds its own UI at runtime and only
 //! reads management records. No executable patching, no save mutation.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mod_api_stable::{
     declare_stable_mod, ClientSceneKindV1, LogLevel, RecordKindV1, SceneKindV1, StableClient,
@@ -46,6 +46,12 @@ const EX_POS: usize = 8;
 const EX_ROAM: usize = 9;
 const EX_HIT: usize = 11;
 
+/// 0.8.0 详情页总评计入的 8 项核心能力（EXTRA 下标）：
+/// last_hit(5), skill_avoid(10), skill_hit(11), positioning(8),
+/// control_speed(2), concentration(1), mental(6), judgement(4)。
+/// 不含 aggressive(0)、ego(3)、order(7)、roaming(9)，也不含分路 stat。
+const CORE8: [usize; 8] = [5, 10, 11, 8, 2, 1, 6, 4];
+
 const TEAM_PATHS: [&str; 6] = [
     "contract.InContract.team_id",
     "contract.team_id",
@@ -55,6 +61,13 @@ const TEAM_PATHS: [&str; 6] = [
     "team",
 ];
 
+/// 跨所有 bind 共享的点击去重表（path → 最近一次生效的 frame）。
+/// 宿主在面板重建后会保留旧路径回调，若只在单个 bind 内去重，
+/// 一次点击会依次触发所有历史注册的回调（1.0.3 实测最多 8 次），
+/// 潜力按钮 6 次循环直接从 0 跳到 90。
+static LAST_CLICK_FRAME: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+static HANDLERS_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 const ST_OTHER: i32 = 0;
 const ST_OWN: i32 = 1;
 const ST_FREE: i32 = 2;
@@ -62,6 +75,7 @@ const ST_FREE: i32 = 2;
 const TABS: [&str; 5] = ["全部", "自由球员", "转会", "升级", "本队"];
 
 #[derive(Clone, Default)]
+#[allow(dead_code)]
 struct Row {
     id: usize,
     name: String,
@@ -70,35 +84,62 @@ struct Row {
     pot_hi: i64,
     team_id: usize,
     team: String,
+    /// 当前 `stat.{top,jungle,mid,bottom,support}`（只读当前值，不再回落到 initial_stat）。
     scores: [f64; 5],
+    /// 当前 `stat.*` 的 12 项风格值（含 ego，总评计算时排除 ego）。
     extra: [f64; 12],
+    /// 当前总评：0.8.0 详情页公式 = 8 项核心能力平均（见 CORE8）。
+    /// 反映成长/衰老后的当前值，和游戏里选手详情页「总评」同一口径。
+    ovr: f64,
+    /// 主分路 = 五条分路能力里最高的一条；五项全为 0 时为 None。
+    main_role: Option<usize>,
     status: i32,
 }
 
+/// 按 0.8.0 引擎公式算当前总评并找出主分路。
+/// 详情页 OVR = 8 项核心能力平均（last_hit / skill_avoid / skill_hit / positioning /
+/// control_speed / concentration / mental / judgement）÷ 8，不含 order / roaming /
+/// aggressive / ego 与分路 stat。实测存档小雪：760 / 8 = 95.0，与详情页 95 一致；
+/// 旧公式 (11 项 + 主分路) ÷ 12 = 91.58 → 91。
+fn compute_ovr(scores: &[f64; 5], extra: &[f64; 12]) -> (f64, Option<usize>) {
+    let mut best: Option<usize> = None;
+    for i in 0..5 {
+        if scores[i] > 0.0 && best.map_or(true, |b| scores[i] > scores[b]) {
+            best = Some(i);
+        }
+    }
+    if best.is_none() {
+        return (0.0, None);
+    }
+    let mut sum = 0.0;
+    for &i in CORE8.iter() {
+        sum += extra[i];
+    }
+    (sum / CORE8.len() as f64, best)
+}
+
 impl Row {
-    fn best_role(&self) -> usize {
-        let mut best = 0;
-        for i in 1..5 {
-            if self.scores[i] > self.scores[best] {
-                best = i;
-            }
-        }
-        best
-    }
-
-    fn score_for(&self, role: i32) -> f64 {
-        if (0..5).contains(&role) {
-            self.scores[role as usize]
-        } else {
-            self.scores[self.best_role()]
+    /// 该球员自己的主分路中文名；五项全 0 时显示 "-"。
+    fn role_cn(&self) -> &'static str {
+        match self.main_role {
+            Some(r) => ROLE_CN[r],
+            None => "-",
         }
     }
 
-    fn role_for(&self, role: i32) -> usize {
-        if (0..5).contains(&role) {
-            role as usize
-        } else {
-            self.best_role()
+    /// 总评（取整方式同引擎整数除法：向下取整）。没有分路能力时返回 "-"。
+    fn ovr_text(&self) -> String {
+        match self.main_role {
+            Some(_) => format!("{}", self.ovr.floor() as i64),
+            None => "-".to_string(),
+        }
+    }
+
+    /// 候选总评 − 本队同主分路最高总评。
+    fn delta(&self, my_best: &[f64; 5]) -> f64 {
+        match self.main_role {
+            Some(role) => self.ovr - my_best[role],
+            None => 0.0,
         }
     }
 
@@ -207,7 +248,6 @@ fn tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
                 s.page = 0;
                 s.sel = 0;
                 s.spawn_fails = 0;
-                s.handlers_done = false;
             }
             return;
         }
@@ -254,9 +294,10 @@ fn tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
         ctx.ui_set_visible(BTN_PATH, true);
     }
 
-    // Keyboard fallback: the panel can always be toggled with F7 even if a
+    // Keyboard fallback: the panel can always be toggled with End (0.8.0's
+    // view.json binds F7 to the vanilla Recruitment screen) even if a
     // hover/click slot is unavailable on the host build.
-    if ctx.key_pressed("F7") {
+    if ctx.key_pressed("End") {
         let open = {
             let mut s = st.lock().unwrap();
             s.open = !s.open;
@@ -266,7 +307,7 @@ fn tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
             }
             s.open
         };
-        write_log(&format!("F7 -> open={open}"));
+        write_log(&format!("End -> open={open}"));
         if ctx.ui_exists(PANEL_PATH) {
             ctx.ui_set_visible(PANEL_PATH, open);
         }
@@ -322,7 +363,6 @@ fn ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
         }
         if spawn_source_tree(ctx, "main", ROOT_SRC, "root") {
             write_log("root spawned");
-            st.lock().unwrap().handlers_done = false;
         } else {
             let mut s = st.lock().unwrap();
             s.spawn_fails += 1;
@@ -389,9 +429,10 @@ fn ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
         }
     }
 
-    if all_ok && !st.lock().unwrap().handlers_done {
+    if all_ok && !st.lock().unwrap().handlers_done && !HANDLERS_REGISTERED.load(std::sync::atomic::Ordering::SeqCst) {
         register_panel_handlers(ctx, st);
         st.lock().unwrap().handlers_done = true;
+        HANDLERS_REGISTERED.store(true, std::sync::atomic::Ordering::SeqCst);
         write_log("handlers registered");
     }
 
@@ -799,6 +840,15 @@ const CHAMP_CN: &[(&str, &str)] = &[
     ("ferryman", "摆渡人"),
     ("bombardier", "炮击手"),
     ("hypnotist", "催眠师"),
+    // 0.8.0 新增 8 个英雄
+    ("gorgon", "蛇发女妖"),
+    ("goblin", "哥布林"),
+    ("skeleton", "骷髅"),
+    ("witch", "女巫"),
+    ("octopus_general", "章鱼将军"),
+    ("mimic", "宝箱怪"),
+    ("scarecrow", "稻草人"),
+    ("clockmaker", "钟表匠"),
 ];
 
 fn champ_name(key: &str) -> &str {
@@ -870,8 +920,8 @@ fn fill_solo_rank(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
     let champs = top_champions(&prof, 3);
 
     let base = format!("{PANEL_PATH}.panel.sr");
-    let role = row.role_for(-1);
-    let _ = ctx.ui_set_text(&format!("{base}.sr_l0"), &format!("{}  ·  {}  ·  {}", row.name, ROLE_CN[role], if row.team.is_empty() { "自由球员" } else { row.team.as_str() }));
+    let role_cn = row.role_cn();
+    let _ = ctx.ui_set_text(&format!("{base}.sr_l0"), &format!("{}  ·  {}  ·  {}", row.name, role_cn, if row.team.is_empty() { "自由球员" } else { row.team.as_str() }));
     let _ = ctx.ui_set_text(&format!("{base}.sr_l1"), &format!("Solo Rank 评分: {rating}   战绩: {wins} 胜 {losses} 负   区域: {region}"));
     let _ = ctx.ui_set_text(&format!("{base}.sr_l2"), &format!("隐藏潜力: {}   年龄: {}", row.pot_text(), row.age));
     let _ = ctx.ui_set_text(&format!("{base}.sr_l3"), "擅长英雄 (图标 + 熟练度):");
@@ -961,25 +1011,38 @@ fn apply_action(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>, action: Acti
 /// in which of the two fires for a plain button. The host delivers BOTH on
 /// this build, so a per-binding frame guard collapses the duplicate — without
 /// it every toggle (role/upgrade) fires twice and cancels itself out.
+/// The guard is shared across every registration of the same path (the host
+/// keeps stale callbacks alive after the panel root is rebuilt, so one click
+/// used to run the action once per historical registration).
+fn claim_click(path: &str, frame: u64) -> bool {
+    let map = LAST_CLICK_FRAME.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut m = map.lock().unwrap();
+    if m.get(path) == Some(&frame) {
+        false
+    } else {
+        m.insert(path.to_string(), frame);
+        true
+    }
+}
+
 fn bind(ctx: &mut StableClient<'_>, path: &str, st: &Arc<Mutex<State>>, action: Action) {
-    let last = Arc::new(AtomicU64::new(u64::MAX));
+    let key = path.to_string();
+    let key2 = path.to_string();
     let a = st.clone();
-    let la = last.clone();
     let clicked = ctx.ui_register_click(path, "", move |c| {
         let f = a.lock().unwrap().frames;
-        if la.swap(f, Ordering::SeqCst) != f {
+        if claim_click(&key, f) {
             apply_action(c, &a, action);
         }
     });
     let b = st.clone();
-    let lb = last.clone();
     let events = ctx.ui_register_path_events(path, move |c| {
         let click = c
             .ui_current_event()
             .map_or(true, |e| e.kind == Some(UiEventKindV1::Click));
         if click {
             let f = b.lock().unwrap().frames;
-            if lb.swap(f, Ordering::SeqCst) != f {
+            if claim_click(&key2, f) {
                 apply_action(c, &b, action);
             }
         }
@@ -1026,6 +1089,7 @@ fn load_all(ctx: &mut StableClient<'_>) -> (Vec<Row>, [f64; 5], usize) {
         }
         let mut scores = [0.0f64; 5];
         for (i, role) in ROLES.iter().enumerate() {
+            // 当前值优先（`stat.*`）；只有该路径读不到时才退回 `initial_stat.*`。
             let a = format!("stat.{role}");
             let b = format!("initial_stat.{role}");
             scores[i] = read_f64(ctx, id, &[&a, &b]).unwrap_or(0.0);
@@ -1036,6 +1100,7 @@ fn load_all(ctx: &mut StableClient<'_>) -> (Vec<Row>, [f64; 5], usize) {
             let b = format!("initial_stat.{key}");
             extra[i] = read_f64(ctx, id, &[&a, &b]).unwrap_or(0.0);
         }
+        let (ovr, main_role) = compute_ovr(&scores, &extra);
         let age = read_i64(ctx, id, &["age"]).unwrap_or(0);
         // The real ceiling is `hidden.potential`; the estimate fields only fill
         // in once the athlete has been scouted.
@@ -1070,15 +1135,29 @@ fn load_all(ctx: &mut StableClient<'_>) -> (Vec<Row>, [f64; 5], usize) {
         } else {
             ST_OTHER
         };
-        rows.push(Row { id, name, age, pot, pot_hi, team_id, team, scores, extra, status });
+        rows.push(Row {
+            id,
+            name,
+            age,
+            pot,
+            pot_hi,
+            team_id,
+            team,
+            scores,
+            extra,
+            ovr,
+            main_role,
+            status,
+        });
     }
 
+    // 本队每条分路上主分路球员的最高当前总评（按主分路归属，而不是任何一项分路能力）。
     let mut best = [0.0f64; 5];
     for r in &rows {
         if r.status == ST_OWN {
-            for i in 0..5 {
-                if r.scores[i] > best[i] {
-                    best[i] = r.scores[i];
+            if let Some(role) = r.main_role {
+                if r.ovr > best[role] {
+                    best[role] = r.ovr;
                 }
             }
         }
@@ -1086,9 +1165,8 @@ fn load_all(ctx: &mut StableClient<'_>) -> (Vec<Row>, [f64; 5], usize) {
     (rows, best, my_team)
 }
 
-fn delta(s: &State, r: &Row) -> f64 {
-    let role = r.role_for(s.role);
-    r.scores[role] - s.my_best[role]
+fn delta(r: &Row, my_best: &[f64; 5]) -> f64 {
+    r.delta(my_best)
 }
 
 fn filtered(s: &State) -> Vec<usize> {
@@ -1100,19 +1178,20 @@ fn filtered(s: &State) -> Vec<usize> {
             let tab_ok = match s.tab {
                 1 => r.status == ST_FREE,
                 2 => r.status == ST_OTHER,
-                3 => delta(s, r) > 0.0 && r.status != ST_OWN,
+                3 => delta(r, &s.my_best) > 0.0 && r.status != ST_OWN,
                 4 => r.status == ST_OWN,
                 _ => true,
             };
+            // 分路筛选：只保留「主分路 == 选中的分路」的球员；五项全 0 的球员不属于任何分路。
+            let role_ok = s.role < 0 || r.main_role == Some(s.role as usize);
             let pot_ok = s.pot_min == 0 || r.pot >= s.pot_min;
             let age_ok = s.age_max == 0 || (r.age > 0 && r.age <= s.age_max);
-            let up_ok = !s.upgrade_only || delta(s, r) > 0.0;
-            tab_ok && pot_ok && age_ok && up_ok
+            let up_ok = !s.upgrade_only || delta(r, &s.my_best) > 0.0;
+            tab_ok && role_ok && pot_ok && age_ok && up_ok
         })
         .map(|(i, _)| i)
         .collect();
 
-    let role = s.role;
     let sort = s.sort;
     list.sort_by(|&a, &b| {
         let ra = &s.rows[a];
@@ -1121,8 +1200,8 @@ fn filtered(s: &State) -> Vec<usize> {
             1 => rb.pot_hi.cmp(&ra.pot_hi),
             2 => ra.age.cmp(&rb.age),
             _ => rb
-                .score_for(role)
-                .partial_cmp(&ra.score_for(role))
+                .ovr
+                .partial_cmp(&ra.ovr)
                 .unwrap_or(std::cmp::Ordering::Equal),
         };
         ord.then_with(|| ra.name.cmp(&rb.name))
@@ -1151,12 +1230,11 @@ fn redraw(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
         let idx = start + slot;
         if idx < list.len() {
             let r = &s.rows[list[idx]];
-            let role = r.role_for(s.role);
             let _ = ctx.ui_set_visible(&base, true);
             let _ = ctx.ui_set_text(&format!("{base}.rk"), &format!("#{:02}", idx + 1));
             let _ = ctx.ui_set_text(&format!("{base}.nm"), &r.name);
-            let _ = ctx.ui_set_text(&format!("{base}.sc"), &format!("{:.2}", r.scores[role]));
-            let _ = ctx.ui_set_text(&format!("{base}.role"), ROLE_CN[role]);
+            let _ = ctx.ui_set_text(&format!("{base}.sc"), &r.ovr_text());
+            let _ = ctx.ui_set_text(&format!("{base}.role"), r.role_cn());
             let _ = ctx.ui_set_text(&format!("{base}.stt"), status_cn(r.status));
             let _ = ctx.ui_set_text(
                 &format!("{base}.ap"),
@@ -1166,7 +1244,7 @@ fn redraw(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
                     r.pot_text()
                 ),
             );
-            let _ = ctx.ui_set_text(&format!("{base}.tags"), &tags_for(r, role));
+            let _ = ctx.ui_set_text(&format!("{base}.tags"), &tags_for(r));
             let sel = idx == s.sel.min(list.len().saturating_sub(1));
             let color = if sel { "#1d4a3eff" } else { "#11131bff" };
             let _ = ctx.ui_set_properties(&base, &format!("color: {color};"));
@@ -1187,7 +1265,7 @@ fn redraw(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
     let sort = match s.sort {
         1 => "潜力",
         2 => "年龄",
-        _ => "评分",
+        _ => "能力值",
     };
     let pot = match s.pot_min {
         0 => "全部".to_string(),
@@ -1243,25 +1321,29 @@ fn redraw(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
     if !list.is_empty() {
         let idx = s.sel.min(list.len() - 1);
         let r = &s.rows[list[idx]];
-        let role = r.role_for(s.role);
-        let d = r.scores[role] - s.my_best[role];
+        let d = delta(r, &s.my_best);
         let _ = ctx.ui_set_text(&format!("{PANEL_PATH}.panel.dcard.d_name"), &r.name);
         let _ = ctx.ui_set_text(
             &format!("{PANEL_PATH}.panel.dcard.d_meta"),
             &format!(
                 "{} · {} · {} 岁 · 潜力 {} · {}",
-                ROLE_CN[role],
+                r.role_cn(),
                 if r.team.is_empty() { "自由球员" } else { r.team.as_str() },
                 r.age,
                 r.pot_text(),
                 status_cn(r.status)
             ),
         );
-        let _ = ctx.ui_set_text(
-            &format!("{PANEL_PATH}.panel.dcard.d_score"),
-            &format!("评分 {:.2} · 提升 {:+.2}", r.scores[role], d),
-        );
-        let reasons = reasons_for(&s, r, role);
+        let score_line = match r.main_role {
+            Some(_) => format!(
+                "能力值 {}（当前总评：8 项核心能力平均） · 比本队同分路 {:+.1}",
+                r.ovr_text(),
+                d
+            ),
+            None => "能力值 -（没有分路能力值）".to_string(),
+        };
+        let _ = ctx.ui_set_text(&format!("{PANEL_PATH}.panel.dcard.d_score"), &score_line);
+        let reasons = reasons_for(&s, r);
         for i in 0..4 {
             let _ = ctx.ui_set_text(
                 &format!("{PANEL_PATH}.panel.dcard.d_r{i}"),
@@ -1270,7 +1352,7 @@ fn redraw(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
         }
         let _ = ctx.ui_set_text(
             &format!("{PANEL_PATH}.panel.dcard.d_hint1"),
-            "查看评分、战绩与擅长英雄。",
+            "查看能力值、战绩与擅长英雄。",
         );
         let _ = ctx.ui_set_text(
             &format!("{PANEL_PATH}.panel.dcard.d_hint2"),
@@ -1280,7 +1362,7 @@ fn redraw(ctx: &mut StableClient<'_>, st: &Arc<Mutex<State>>) {
     let _ = ctx.ui_set_visible(&format!("{PANEL_PATH}.panel.sr"), s.sr_open);
 }
 
-fn tags_for(r: &Row, role: usize) -> String {
+fn tags_for(r: &Row) -> String {
     let mut t: Vec<&str> = Vec::new();
     if r.pot >= 95 {
         t.push("精英潜力");
@@ -1292,23 +1374,24 @@ fn tags_for(r: &Row, role: usize) -> String {
     } else if r.age <= 24 {
         t.push("黄金年龄");
     }
-    let score = r.scores[role];
-    if score >= 90.0 {
-        t.push(match role {
-            0 => "顶级对抗路",
-            1 => "顶级打野",
-            2 => "顶级中路",
-            3 => "顶级发育路",
-            _ => "顶级游走",
-        });
-    } else if score >= 82.0 {
-        t.push(match role {
-            0 => "团战型对抗路",
-            1 => "节奏型打野",
-            2 => "操作型中路",
-            3 => "发育核心",
-            _ => "稳健游走",
-        });
+    if let Some(role) = r.main_role {
+        if r.ovr >= 90.0 {
+            t.push(match role {
+                0 => "顶级对抗路",
+                1 => "顶级打野",
+                2 => "顶级中路",
+                3 => "顶级发育路",
+                _ => "顶级游走",
+            });
+        } else if r.ovr >= 82.0 {
+            t.push(match role {
+                0 => "团战型对抗路",
+                1 => "节奏型打野",
+                2 => "操作型中路",
+                3 => "发育核心",
+                _ => "稳健游走",
+            });
+        }
     }
     if r.extra[EX_AGGR] >= 65.0 {
         t.push("侵略性强");
@@ -1320,18 +1403,19 @@ fn tags_for(r: &Row, role: usize) -> String {
     }
 }
 
-fn reasons_for(s: &State, r: &Row, role: usize) -> Vec<String> {
+fn reasons_for(s: &State, r: &Row) -> Vec<String> {
     let mut out = Vec::new();
     if r.pot >= 95 {
         out.push("精英潜力".to_string());
     } else if r.pot >= 85 {
         out.push("高潜力".to_string());
     }
-    let score = r.scores[role];
-    if score >= 90.0 {
-        out.push(format!("精英{}", ROLE_CN[role]));
-    } else if score >= 82.0 {
-        out.push(format!("强力{}", ROLE_CN[role]));
+    if let Some(role) = r.main_role {
+        if r.ovr >= 90.0 {
+            out.push(format!("精英{}", ROLE_CN[role]));
+        } else if r.ovr >= 82.0 {
+            out.push(format!("强力{}", ROLE_CN[role]));
+        }
     }
     if r.age > 0 && r.age <= 20 {
         out.push("年轻".to_string());
@@ -1355,12 +1439,12 @@ fn reasons_for(s: &State, r: &Row, role: usize) -> Vec<String> {
     }
     if r.status == ST_OWN {
         out.push("本队球员".to_string());
-    } else if delta(s, r) > 0.0 {
-        out.push(format!("比本队同位置高 {:+.1}", delta(s, r)));
+    } else if delta(r, &s.my_best) > 0.0 {
+        out.push(format!("比本队同分路高 {:+.1}", delta(r, &s.my_best)));
     }
     out.truncate(4);
     if out.is_empty() {
-        out.push("评分均衡".to_string());
+        out.push("能力值均衡".to_string());
     }
     out
 }
@@ -1418,8 +1502,16 @@ fn probe_dir() -> std::path::PathBuf {
     dir
 }
 
+/// 日志超过这个字节数就整体轮换（删掉重开），免得一局玩下来把盘写满。
+const LOG_MAX_BYTES: u64 = 1_000_000;
+
 fn write_log(msg: &str) {
     let path = probe_dir().join("log.txt");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > LOG_MAX_BYTES {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         use std::io::Write;
         let _ = writeln!(f, "[kpl_scout] {msg}");
@@ -1818,7 +1910,7 @@ fn build_header() -> String {
         42,
         760,
         20,
-        "按角色评分的选人面板 · 缓存数据库 / 实时筛选",
+        "按分路筛选 · 能力值 = 当前总评（与游戏内详情页一致）",
         12,
         "label",
         "Left",
@@ -1890,7 +1982,7 @@ fn build_status() -> String {
     s.push_str(&col("v_region", 302, 96, "地区: 全部", val));
     s.push_str(&col("v_rows", 416, 110, "行: 0", val));
     s.push_str(&col("k_rules", 32, 44, "条件:", key));
-    s.push_str(&label("v_sort", 78, 128, 96, 20, "排序: 评分", 12, "label", "Left", val));
+    s.push_str(&label("v_sort", 78, 128, 96, 20, "排序: 能力值", 12, "label", "Left", val));
     s.push_str(&label("v_pot", 190, 128, 96, 20, "潜力: 全部", 12, "label", "Left", val));
     s.push_str(&label("v_age", 302, 128, 96, 20, "年龄: 全部", 12, "label", "Left", val));
     s.push_str(&label("v_up", 416, 128, 96, 20, "升级: 全部", 12, "label", "Left", val));
@@ -1949,7 +2041,7 @@ thead:empty {
     );
     s.push_str(&header_label("h_rk", 20, 44, "排名"));
     s.push_str(&header_label("h_nm", 64, 280, "名字"));
-    s.push_str(&header_label("h_sc", 344, 90, "评分"));
+    s.push_str(&header_label("h_sc", 344, 90, "能力值"));
     s.push_str(&header_label("h_role", 434, 90, "位置"));
     s.push_str(&header_label("h_stt", 524, 120, "状态"));
     s.push_str(&header_label("h_ap", 644, 120, "年龄 / 潜力"));
@@ -2276,6 +2368,18 @@ declare_stable_mod!(init);
 mod tests {
     use super::*;
 
+    /// 0.8.0 的 view.json 里 F7 绑着原版「招募」界面；面板热键改用 End
+    /// （引擎按键表里有 End，view.json 未绑定）。
+    #[test]
+    fn panel_hotkey_is_end_not_f7() {
+        let full = include_str!("lib.rs");
+        let prod = full.split("#[cfg(test)]").next().unwrap_or(full);
+        assert!(prod.contains("ctx.key_pressed(\"End\")"), "toggle hotkey must be End");
+        assert!(!prod.contains("key_pressed(\"F7\")"), "must not use F7 (taken by view.json)");
+        // 日志轮转阈值必须在
+        assert!(prod.contains("LOG_MAX_BYTES"), "log rotation must exist");
+    }
+
     #[test]
     fn dump_sources() {
         let dir = std::env::temp_dir().join("kpl_scout_src");
@@ -2296,5 +2400,135 @@ mod tests {
                 std::fs::write(dir.join(format!("row{i}.{}.ui", k.name)), &k.src).unwrap();
             }
         }
+    }
+
+    fn mk_row(id: usize, name: &str, scores: [f64; 5], extra: [f64; 12], status: i32) -> Row {
+        let (ovr, main_role) = compute_ovr(&scores, &extra);
+        Row {
+            id,
+            name: name.to_string(),
+            age: 25,
+            pot: 90,
+            pot_hi: 90,
+            team_id: 1,
+            team: "T".to_string(),
+            scores,
+            extra,
+            ovr,
+            main_role,
+            status,
+        }
+    }
+
+    fn fill_extra(v: f64) -> [f64; 12] {
+        let mut e = [v; 12];
+        e[EX_EGO] = 99.0; // ego 不计入总评
+        e
+    }
+
+    fn test_state(rows: Vec<Row>) -> State {
+        let mut s = State::new();
+        s.rows = rows;
+        s.my_best = [0.0; 5];
+        s
+    }
+
+    /// 0.8.0 引擎详情页 OVR 公式：8 项核心能力平均（不含 order/roaming/aggressive/ego
+    /// 与分路 stat）。实测存档小雪：760 / 8 = 95.0 → 详情页 95；旧 12 项公式得 91.58→91。
+    #[test]
+    fn ovr_matches_detail_page_formula() {
+        // 小雪（存档 stat，EXTRA 顺序：aggr, conc, ctrl, ego, judg, last, mental, order, pos, roam, avoid, hit）
+        // 核心 8 项：last 100 + avoid 91 + hit 96 + pos 98 + ctrl 93 + conc 96 + mental 93 + judg 93 = 760
+        let extra = [
+            89.0, 96.0, 93.0, 89.0, 93.0, 100.0, 93.0, 86.0, 98.0, 73.0, 91.0, 96.0,
+        ];
+        let scores = [16.0, 0.0, 0.0, 91.0, 0.0];
+        let (ovr, role) = compute_ovr(&scores, &extra);
+        assert_eq!(role, Some(3));
+        assert!((ovr - 95.0).abs() < 1e-9, "ovr = {ovr}");
+        assert_eq!(ovr.floor() as i64, 95);
+
+        // athlete 0（cxyy）存档 stat：核心 8 项和 522 → 65.25 → 65；主分路发育路
+        // stat 顺序（存档）：last=52, avoid=41, hit=55, pos=60, ctrl=70, conc=54,
+        // mental=95, judg=95, order=17, roam=36, aggr=85, ego=100
+        let st = [85.0, 54.0, 70.0, 100.0, 95.0, 52.0, 95.0, 17.0, 60.0, 36.0, 41.0, 55.0];
+        let (ovr0, role0) = compute_ovr(&[0.0, 0.0, 0.0, 97.0, 0.0], &st);
+        assert_eq!(role0, Some(3));
+        assert!((ovr0 - 522.0 / 8.0).abs() < 1e-9, "ovr0 = {ovr0}");
+        assert_eq!(ovr0.floor() as i64, 65);
+
+        // 五项全 0：没有主分路、总评 0、显示 "-"
+        let empty = mk_row(9, "blank", [0.0; 5], [0.0; 12], ST_OTHER);
+        assert_eq!(empty.main_role, None);
+        assert_eq!(empty.role_cn(), "-");
+        assert_eq!(empty.ovr_text(), "-");
+    }
+
+    /// 跨注册共享的点击去重：同一路径同一帧只生效一次，下一帧可再次触发。
+    #[test]
+    fn click_claim_is_shared_across_registrations() {
+        let path = "test.click.claim";
+        assert!(claim_click(path, 10));
+        assert!(!claim_click(path, 10), "second callback in the same frame must be dropped");
+        assert!(!claim_click(path, 10), "stale registrations must also be dropped");
+        assert!(claim_click(path, 11), "next frame is a new click");
+    }
+
+    /// 分路筛选必须真的过滤：选中「打野」只留下主分路 = 打野的人，且每行显示的主分路
+    /// 是该球员自己的主分路，不是被选中的筛选按钮；排序按当前总评降序。
+    #[test]
+    fn role_filter_filters_by_main_role() {
+        let rows = vec![
+            mk_row(1, "top_main", [95.0, 11.0, 0.0, 0.0, 0.0], fill_extra(80.0), ST_OTHER),
+            mk_row(2, "jg_main", [0.0, 87.0, 0.0, 0.0, 47.0], fill_extra(60.0), ST_OTHER),
+            mk_row(3, "bottom_main", [0.0, 0.0, 0.0, 97.0, 0.0], fill_extra(63.0), ST_OTHER),
+            mk_row(4, "mid_main", [0.0, 0.0, 81.0, 0.0, 0.0], fill_extra(70.0), ST_OTHER),
+            mk_row(5, "blank", [0.0; 5], [0.0; 12], ST_OTHER),
+        ];
+        let mut s = test_state(rows);
+        s.role = 1; // 打野
+        let list = filtered(&s);
+        let names: Vec<&str> = list.iter().map(|&i| s.rows[i].name.as_str()).collect();
+        assert_eq!(names, vec!["jg_main"], "role filter must only keep main-role matches");
+
+        s.role = -1; // 全部
+        let all = filtered(&s);
+        assert_eq!(all.len(), 5);
+        // 默认按总评降序（8 项核心均值 = fill_extra 值：80 > 70 > 63 > 60）；blank 0
+        let order: Vec<&str> = all.iter().map(|&i| s.rows[i].name.as_str()).collect();
+        assert_eq!(order, vec!["top_main", "mid_main", "bottom_main", "jg_main", "blank"]);
+        // 每行的位置列显示各自的主分路
+        assert_eq!(s.rows[all[0]].role_cn(), "对抗路");
+        assert_eq!(s.rows[all[1]].role_cn(), "中路");
+        assert_eq!(s.rows[all[2]].role_cn(), "发育路");
+        assert_eq!(s.rows[all[3]].role_cn(), "打野");
+        assert_eq!(s.rows[all[4]].role_cn(), "-");
+    }
+
+    /// 本队同分路最高总评按主分路归属；仅升级页签只留总评高于本队同分路最高的人。
+    #[test]
+    fn upgrade_tab_uses_current_ovr_by_main_role() {
+        // 本队打野：主分路打野 95，总评 = 8 项核心均值 = 60
+        let own = mk_row(1, "own_jg", [0.0, 95.0, 0.0, 0.0, 0.0], fill_extra(60.0), ST_OWN);
+        // 敌方打野：主分路打野 90，总评 = 70 > 60 → 升级
+        let better = mk_row(2, "better_jg", [0.0, 90.0, 0.0, 0.0, 0.0], fill_extra(70.0), ST_OTHER);
+        // 敌方中路：总评很高但不是打野 → 在本队打野比较下不能算进「升级」
+        let other_role = mk_row(3, "mid", [0.0, 0.0, 99.0, 0.0, 0.0], fill_extra(99.0), ST_OTHER);
+        let mut s = test_state(vec![own, better, other_role]);
+        let own_rows = s.rows.iter().filter(|r| r.status == ST_OWN).collect::<Vec<_>>();
+        let mut best = [0.0f64; 5];
+        for r in own_rows {
+            if let Some(role) = r.main_role {
+                best[role] = best[role].max(r.ovr);
+            }
+        }
+        // 本队中路已有一名同水平选手：other_role 不该算「升级」
+        best[2] = s.rows[2].ovr;
+        s.my_best = best;
+        assert!((s.my_best[1] - 60.0).abs() < 1e-9, "my_best[jg] = {}", s.my_best[1]);
+        s.tab = 3;
+        let list = filtered(&s);
+        let names: Vec<&str> = list.iter().map(|&i| s.rows[i].name.as_str()).collect();
+        assert_eq!(names, vec!["better_jg"]);
     }
 }
