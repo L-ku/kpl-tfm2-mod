@@ -7,6 +7,10 @@
     "remapping": "asset/kpl_real/text/ui",
     "type": "merge"
   },
+  "asset/base/text/news": {
+    "remapping": "asset/kpl_real/text/news",
+    "type": "merge"
+  },
   "asset/base/aseprite_resources/team_logo#sheet": {
     "remapping": "asset/kpl_real/aseprite_resources/team_logo#sheet",
     "type": "override"

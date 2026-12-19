@@ -1,0 +1,35 @@
+{
+  "zh-hans": {
+    "international_seed": {
+      "title": "国际赛事种子队伍分配公告",
+      "content": "本赛季国际赛事种子队伍已根据当前赛区实力排名确定。",
+      "cm_header": "年度总决赛 / 世界挑战者杯",
+      "ce_header": "东部挑战者杯",
+      "cw_header": "西部挑战者杯",
+      "teams": "支队伍",
+      "header_slots": "名额"
+    }
+  },
+  "zh-hant": {
+    "international_seed": {
+      "title": "國際賽事種子隊伍分配公告",
+      "content": "本賽季國際賽事種子隊伍已根據當前賽區實力排名確定。",
+      "cm_header": "年度總決賽 / 世界挑戰者盃",
+      "ce_header": "東部挑戰者盃",
+      "cw_header": "西部挑戰者盃",
+      "teams": "支隊伍",
+      "header_slots": "名額"
+    }
+  },
+  "en": {
+    "international_seed": {
+      "title": "International Tournament Seed Allocation",
+      "content": "The international tournament seeds for this season have been determined based on current regional power rankings.",
+      "cm_header": "Annual Finals / World Challenger Cup",
+      "ce_header": "Challengers Cup Eastern",
+      "cw_header": "Challengers Cup Western",
+      "teams": " teams",
+      "header_slots": "Slots"
+    }
+  }
+}
