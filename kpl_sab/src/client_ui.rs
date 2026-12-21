@@ -851,7 +851,7 @@ pub(crate) fn sab_page_src() -> String {
     #gname:label {{
       @"asset/base/style/main#bold_label";
       x: 0px;
-      width: 60px;
+      width: 96px;
       height: 26px;
       size: 17;
       color: #37d5b3ff;
@@ -1087,7 +1087,7 @@ pub(crate) fn po_header_src() -> String {
     @"asset/base/style/main#bold_label";
     x: 32px;
     y: 14px;
-    width: 480px;
+    width: 240px;
     height: 32px;
     size: 23;
     color: #ffffffff;
@@ -1101,7 +1101,7 @@ pub(crate) fn po_header_src() -> String {
     @"asset/base/style/main#label";
     x: 34px;
     y: 56px;
-    width: 680px;
+    width: 1120px;
     height: 16px;
     size: 11;
     color: #8a93a6ff;
@@ -1113,9 +1113,9 @@ pub(crate) fn po_header_src() -> String {
 
   #sab_tab:color_icon_button {
     @"asset/base/style/main#secondary_button";
-    x: 560px;
-    y: 16px;
-    width: 146px;
+    x: 310px;
+    y: 14px;
+    width: 148px;
     height: 40px;
     text: {
       text: "常规赛 SAB";
@@ -1128,9 +1128,9 @@ pub(crate) fn po_header_src() -> String {
 
   #an_tab:color_icon_button {
     @"asset/base/style/main#secondary_button";
-    x: 714px;
-    y: 16px;
-    width: 146px;
+    x: 466px;
+    y: 14px;
+    width: 148px;
     height: 40px;
     text: {
       text: "年总积分榜";
@@ -1143,9 +1143,9 @@ pub(crate) fn po_header_src() -> String {
 
   #po_tab:color_icon_button {
     @"asset/base/style/main#secondary_button";
-    x: 868px;
-    y: 16px;
-    width: 146px;
+    x: 622px;
+    y: 14px;
+    width: 148px;
     height: 40px;
     text: {
       text: "季后赛对阵";
@@ -1158,12 +1158,27 @@ pub(crate) fn po_header_src() -> String {
 
   #rot_tab:color_icon_button {
     @"asset/base/style/main#secondary_button";
-    x: 1022px;
-    y: 16px;
+    x: 778px;
+    y: 14px;
     width: 152px;
     height: 40px;
     text: {
       text: "年总大名单";
+      font: "asset/base/font/set/bold";
+      size: 15;
+      align_x: Center;
+      align_y: Center;
+    }
+  }
+
+  #hon_tab:color_icon_button {
+    @"asset/base/style/main#secondary_button";
+    x: 938px;
+    y: 14px;
+    width: 148px;
+    height: 40px;
+    text: {
+      text: "荣誉殿堂";
       font: "asset/base/font/set/bold";
       size: 15;
       align_x: Center;
@@ -1302,6 +1317,13 @@ pub(crate) struct PoState {
     pub(crate) rot_btn_aids: Vec<usize>,
     pub(crate) rot_pending: u8,
     pub(crate) rot_msg: String,
+    /// 荣誉殿堂页（page == 4）已建好的历届荣誉行计数、视图模式（0=五大分路王 / 1=最佳阵容）与当前选中事件。
+    pub(crate) hon_hist_rows: usize,
+    pub(crate) hon_mode: u8,
+    pub(crate) hon_sel_id: String,
+    pub(crate) hon_hist_ids: Vec<String>,
+    /// 「KPL 颁奖盛典」全屏交互动画与邀请函运行态。
+    pub(crate) gala: GalaRuntime,
     /// 首发页（Lineup）上一帧剩余待登场人数（用于检测“玩家刚把待登场替补排入首发”触发点亮反馈）。
     pub(crate) lineup_last_match: Option<(usize, usize)>,
     pub(crate) lineup_prev_rem: Option<usize>,
@@ -1315,6 +1337,14 @@ pub(crate) struct PoState {
     /// 客户端队伍选手名映射缓存（按 `season_id` 自动失效），杜绝 `Lineup` / `Match` 每渲染帧全扫 1500 名 Athlete。
     pub(crate) client_rosters: HashMap<usize, Vec<(usize, String)>>,
     pub(crate) client_rosters_season: usize,
+    /// 最近一次已应用到 UI 的页签编号（仅在切页 / 打开 / 子树新建时重刷可见性与标签样式）。
+    pub(crate) applied_page: Option<u8>,
+    /// 五页各自最近一次重绘的数据签名（数据未变时 60 帧周期刷新直接 0 UI FFI 跳过）。
+    pub(crate) page_sigs: [String; 5],
+    /// 顶栏季后赛状态文案最近一次渲染对应的 `kpl_po_board` 签名。
+    pub(crate) header_po_sig: String,
+    /// 原生 `rank.ui` 中国页当前显示的分组徽标文案缓存（无变化时 0 UI 写入）。
+    pub(crate) rank_badge_text: String,
 }
 
 pub(crate) struct PoExt {
@@ -1351,6 +1381,7 @@ impl StableExtension for PoExt {
         let st = self.st.clone();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             po_tick(ctx, &st, dt);
+            gala_tick(ctx, &st, dt);
         }));
         self.busy.store(false, Ordering::SeqCst);
     }
@@ -1362,6 +1393,7 @@ impl StableExtension for PoExt {
         let st = self.st.clone();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             po_render_rot_overlay(ctx, &st);
+            gala_post_render(ctx, &st);
         }));
     }
 }
@@ -1396,6 +1428,11 @@ pub(crate) fn po_tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>, dt_m
                 s.rot_btn_aids.clear();
                 s.rot_pending = 0;
                 s.rot_msg.clear();
+                s.hon_hist_rows = 0;
+                s.hon_mode = 0;
+                s.hon_sel_id.clear();
+                s.hon_hist_ids.clear();
+                s.gala = GalaRuntime::default();
                 s.lineup_last_match = None;
                 s.lineup_prev_rem = None;
                 s.lineup_pulse = None;
@@ -1407,6 +1444,10 @@ pub(crate) fn po_tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>, dt_m
                 s.bound.clear();
                 s.client_rosters.clear();
                 s.client_rosters_season = 0;
+                s.applied_page = None;
+                s.page_sigs = Default::default();
+                s.header_po_sig.clear();
+                s.rank_badge_text.clear();
             }
             return;
         }
@@ -1445,7 +1486,7 @@ pub(crate) fn po_tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>, dt_m
     }
     // 比赛流程界面（BP、对局、赛后）会盖住管理 UI，按钮跟着原版底部栏一起藏。
     let in_match = matches!(
-        ctx.client_scene_kind(),
+        cscene,
         Some(ClientSceneKindV1::Match)
             | Some(ClientSceneKindV1::MatchResult)
             | Some(ClientSceneKindV1::InGame)
@@ -1457,6 +1498,8 @@ pub(crate) fn po_tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>, dt_m
             let mut s = st.lock().unwrap();
             let was = s.open;
             s.open = false;
+            s.visible_set = false;
+            s.applied_page = None;
             was
         };
         if was && ctx.ui_exists(PO_UI_PATH) {
@@ -1470,20 +1513,40 @@ pub(crate) fn po_tick(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>, dt_m
     if ctx.ui_visible(PO_BTN_PATH) == Some(false) {
         ctx.ui_set_visible(PO_BTN_PATH, true);
     }
-    if ctx.key_pressed("Home") {
+    if ctx.key_pressed("Home") && !st.lock().unwrap().gala.active {
         let open = {
             let mut s = st.lock().unwrap();
             s.open = !s.open;
             s.dirty = true;
+            s.applied_page = None;
             s.open
         };
         if ctx.ui_exists(PO_UI_PATH) {
             ctx.ui_set_visible(PO_UI_PATH, open);
         }
     }
-    // 服务端回执（挑对手成功/被拒）先抽干：`take_events` 不清就会积压，
-    // 而且面板要立刻显示「提交成功 / 为什么没成功」。
-    po_drain_breaker_ack(ctx, st);
+    // 原生排名页（rank.ui）打开且选中「中国」标签页时，自动叠加当前所看分组徽标（一组/二组/三组 或 S/A/B 组）。
+    po_tick_rank_badge(ctx, st);
+
+    // 面板关闭时仅维护底部「综合赛制」按钮，跳过 85+ 次/帧的面板子树巡检。
+    let is_open = st.lock().unwrap().open;
+    if !is_open {
+        po_ensure_btn(ctx, st);
+        let need_hide = {
+            let mut s = st.lock().unwrap();
+            s.applied_page = None;
+            if s.visible_set {
+                s.visible_set = false;
+                true
+            } else {
+                false
+            }
+        };
+        if need_hide && ctx.ui_exists(PO_UI_PATH) {
+            let _ = ctx.ui_set_visible(PO_UI_PATH, false);
+        }
+        return;
+    }
     let rows_before = po_ensure_ui(ctx, st);
     let dirty = {
         let mut s = st.lock().unwrap();
@@ -1529,6 +1592,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         }
     }
     let shell = format!("{PO_UI_PATH}.panel");
+    let mut tree_changed = false;
     if !ctx.ui_exists(&shell) {
         // 同样不能 return：面板外壳被引擎重建掉的那一刻，下面「设置根可见性 +
         // 应用页签 + 写诊断」必须照常跑到，否则面板就又变成一块看不见的死 UI。
@@ -1538,7 +1602,11 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         {
             let mut s = st.lock().unwrap();
             s.rebuilds = s.rebuilds.saturating_add(1);
+            s.applied_page = None;
+            s.page_sigs = Default::default();
+            s.header_po_sig.clear();
         }
+        tree_changed = true;
     }
     let header = format!("{shell}.header");
     if !ctx.ui_exists(&header) {
@@ -1546,91 +1614,129 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         // 提前返回会让面板整个「隐形」（根节点可见性永远不再被更新）。
         let _ = po_spawn_tree(ctx, &shell, &po_header_src());
         po_unbind_under(st, &header);
+        tree_changed = true;
     }
-    // 绑定：**每个节点独立判断**（`bound: HashSet<路径>`）。
-    //
-    // 旧写法是 `handlers` / `tabs_bound` 两个整块布尔：一旦置位，只有「close 节点
-    // 消失」才会复位，且复位时把页签一起废掉；反过来 close 在、某个页签没建出来
-    // 时，那个页签是**永久死**的（永不重试）。用户报的「点面板切换哪都没反应」
-    // 就是这个形状。现在谁在就绑谁、谁被引擎重建掉只丢它自己那一条。
-    let mut to_bind: Vec<(String, u8)> = Vec::new();
-    let close_path = format!("{shell}.header.close");
-    if ctx.ui_exists(&close_path) {
-        to_bind.push((close_path, u8::MAX)); // u8::MAX = 关面板
-    }
-    // 全屏遮罩：点空白处也关面板（兜底，见 `PO_ROOT_SRC` 的说明）。
-    let fade_path = format!("{PO_UI_PATH}.fade");
-    if ctx.ui_exists(&fade_path) {
-        to_bind.push((fade_path, u8::MAX));
-    }
-    for (path, page) in [
-        (SAB_TAG_PATH, 0u8),
-        (AN_TAG_PATH, 1),
-        (AN_TAG_PO_PATH, 2),
-        (ROT_TAG_PATH, 3),
-    ] {
-        if ctx.ui_exists(path) {
-            to_bind.push((path.to_string(), page));
+    // 面板打开且所有子树都已就绪时，每 30 帧（0.5s）做一次全量绑定/节点存活巡检即可，
+    // 不在 60 FPS 每一帧重复扫描 24+ 个按钮与 12 行资格赛节点；子树刚建/刚重建/绑定未满时立即巡检。
+    let (frames_now, all_built, need_audit) = {
+        let s = st.lock().unwrap();
+        let built = s.rows >= PO_ROWS
+            && s.an_rows >= AN_MAX_ROWS
+            && s.sab_rows >= SAB_TOTAL_ROWS
+            && s.rot_p_rows >= ROT_PLAYER_SLOTS
+            && s.rot_d_rows >= ROT_D8_SLOTS
+            && s.hon_hist_rows >= HON_HIST_SLOTS;
+        let audit = tree_changed || !built || s.bound.len() < 52 || s.frames % 30 == 0;
+        (s.frames, built, audit)
+    };
+    let _ = frames_now;
+    if need_audit {
+        let mut to_bind: Vec<(String, u8)> = Vec::new();
+        let close_path = format!("{shell}.header.close");
+        if ctx.ui_exists(&close_path) {
+            to_bind.push((close_path, u8::MAX)); // u8::MAX = 关面板
         }
-    }
-    // 年总大名单页：左栏 12 个选手切换按钮 + 重置最优 7 人按钮 + 右上角 5Ban(3+2) 开关按钮。
-    let rot_page = format!("{shell}.rot");
-    if ctx.ui_exists(&rot_page) {
-        let preset_path = format!("{rot_page}.preset");
-        if ctx.ui_exists(&preset_path) && !st.lock().unwrap().bound.contains(&preset_path) {
-            po_bind_rot_reset(ctx, st, &preset_path);
-            st.lock().unwrap().bound.insert(preset_path);
+        // 全屏遮罩：点空白处也关面板（兜底，见 `PO_ROOT_SRC` 的说明）。
+        let fade_path = format!("{PO_UI_PATH}.fade");
+        if ctx.ui_exists(&fade_path) {
+            to_bind.push((fade_path, u8::MAX));
         }
-        let ban5_path = format!("{rot_page}.ban5_btn");
-        if ctx.ui_exists(&ban5_path) && !st.lock().unwrap().bound.contains(&ban5_path) {
-            po_bind_ban5_toggle(ctx, st, &ban5_path);
-            st.lock().unwrap().bound.insert(ban5_path);
-        }
-        for i in 0..ROT_PLAYER_SLOTS {
-            let pbtn = format!("{rot_page}.pbtn{i}");
-            if ctx.ui_exists(&pbtn) && !st.lock().unwrap().bound.contains(&pbtn) {
-                po_bind_rot_slot(ctx, st, &pbtn, i);
-                st.lock().unwrap().bound.insert(pbtn);
+        for (path, page) in [
+            (SAB_TAG_PATH, 0u8),
+            (AN_TAG_PATH, 1),
+            (AN_TAG_PO_PATH, 2),
+            (ROT_TAG_PATH, 3),
+            (HON_TAG_PATH, 4),
+        ] {
+            if ctx.ui_exists(path) {
+                to_bind.push((path.to_string(), page));
             }
         }
-    }
-    // 突围赛 4 个挑人按钮：路径常驻，绑一次即可（队 id 在闭包里现读，
-    // 见 `po_bind_pick`）。它们不走 `to_bind` 那条页签通道，单独处理。
-    let brk = format!("{shell}.an.qual.brk");
-    for i in 0..4 {
-        let path = format!("{brk}.bopt{i}");
-        if !ctx.ui_exists(&path) {
-            continue;
+        // 荣誉殿堂页（page == 4）：双视图切换、观看颁奖典礼、历届荣誉墙 24 个行按钮。
+        let hon_page = format!("{shell}.hon");
+        if ctx.ui_exists(&hon_page) {
+            for (suffix, mode) in [("mode_lk", 0u8), ("mode_ap", 1u8)] {
+                let mp = format!("{hon_page}.{suffix}");
+                if ctx.ui_exists(&mp) && !st.lock().unwrap().bound.contains(&mp) {
+                    po_bind_hon_mode(ctx, st, &mp, mode);
+                    st.lock().unwrap().bound.insert(mp);
+                }
+            }
+            let gp = format!("{hon_page}.gala_play");
+            if ctx.ui_exists(&gp) && !st.lock().unwrap().bound.contains(&gp) {
+                po_bind_hon_gala_btn(ctx, st, &gp);
+                st.lock().unwrap().bound.insert(gp);
+            }
+            let hcont = format!("{hon_page}.hlist.contents");
+            for i in 0..HON_HIST_SLOTS {
+                let hp = format!("{hcont}.hev{i}");
+                if ctx.ui_exists(&hp) && !st.lock().unwrap().bound.contains(&hp) {
+                    po_bind_hon_hist(ctx, st, &hp, i);
+                    st.lock().unwrap().bound.insert(hp);
+                }
+            }
         }
-        if st.lock().unwrap().bound.contains(&path) {
-            continue;
+        // 年总大名单页：左栏 12 个选手切换按钮 + 重置最优 7 人按钮 + 右上角 5Ban(3+2) 开关按钮。
+        let rot_page = format!("{shell}.rot");
+        if ctx.ui_exists(&rot_page) {
+            let preset_path = format!("{rot_page}.preset");
+            if ctx.ui_exists(&preset_path) && !st.lock().unwrap().bound.contains(&preset_path) {
+                po_bind_rot_reset(ctx, st, &preset_path);
+                st.lock().unwrap().bound.insert(preset_path);
+            }
+            let ban5_path = format!("{rot_page}.ban5_btn");
+            if ctx.ui_exists(&ban5_path) && !st.lock().unwrap().bound.contains(&ban5_path) {
+                po_bind_ban5_toggle(ctx, st, &ban5_path);
+                st.lock().unwrap().bound.insert(ban5_path);
+            }
+            for i in 0..ROT_PLAYER_SLOTS {
+                let pbtn = format!("{rot_page}.pbtn{i}");
+                if ctx.ui_exists(&pbtn) && !st.lock().unwrap().bound.contains(&pbtn) {
+                    po_bind_rot_slot(ctx, st, &pbtn, i);
+                    st.lock().unwrap().bound.insert(pbtn);
+                }
+            }
         }
-        po_bind_pick(ctx, st, &path, i);
-        st.lock().unwrap().bound.insert(path);
-    }
-    // 节点被引擎重建后旧 handler 随节点一起没了，剔掉这些条目才能重绑。
-    {
-        let mut s = st.lock().unwrap();
-        let live = s.bound.iter().filter(|p| ctx.ui_exists(p)).cloned().collect::<Vec<_>>();
-        s.bound = live.into_iter().collect();
-    }
-    for (path, page) in to_bind {
-        if st.lock().unwrap().bound.contains(&path) {
-            continue;
+        // 突围赛 4 个挑人按钮：路径常驻，绑一次即可（队 id 在闭包里现读，
+        // 见 `po_bind_pick`）。它们不走 `to_bind` 那条页签通道，单独处理。
+        let brk = format!("{shell}.an.qual.brk");
+        for i in 0..4 {
+            let path = format!("{brk}.bopt{i}");
+            if !ctx.ui_exists(&path) {
+                continue;
+            }
+            if st.lock().unwrap().bound.contains(&path) {
+                continue;
+            }
+            po_bind_pick(ctx, st, &path, i);
+            st.lock().unwrap().bound.insert(path);
         }
-        if page == u8::MAX {
-            po_bind(ctx, st, &path, true);
-        } else {
-            po_bind_tab(ctx, st, &path, page);
+        // 节点被引擎重建后旧 handler 随节点一起没了，剔掉这些条目才能重绑。
+        {
+            let mut s = st.lock().unwrap();
+            let live = s.bound.iter().filter(|p| ctx.ui_exists(p)).cloned().collect::<Vec<_>>();
+            s.bound = live.into_iter().collect();
         }
-        st.lock().unwrap().bound.insert(path);
+        for (path, page) in to_bind {
+            if st.lock().unwrap().bound.contains(&path) {
+                continue;
+            }
+            if page == u8::MAX {
+                po_bind(ctx, st, &path, true);
+            } else {
+                po_bind_tab(ctx, st, &path, page);
+            }
+            st.lock().unwrap().bound.insert(path);
+        }
+        // 旧诊断字段（仅日志用）：`handlers` = 有没有绑上任何东西。
+        {
+            let mut s = st.lock().unwrap();
+            s.handlers = !s.bound.is_empty();
+            s.tabs_bound = s.bound.contains(AN_TAG_PATH);
+        }
     }
-    // 旧诊断字段（仅日志用）：`handlers` = 有没有绑上任何东西。
-    {
-        let mut s = st.lock().unwrap();
-        s.handlers = !s.bound.is_empty();
-        s.tabs_bound = s.bound.contains(AN_TAG_PATH);
-    }
+    let mut spawned_any = tree_changed;
+    if need_audit || !all_built {
     // 常规赛 SAB 页（三列 × 6 行，不用滚动）。
     //
     // ⚠️ 建不出来**不 return**：这页排在积分榜和对阵卡之前，一旦它连续失败
@@ -1638,6 +1744,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
     // 还会再试。
     if !ctx.ui_exists(&format!("{shell}.sab")) {
         let _ = po_spawn_tree(ctx, &shell, &sab_page_src());
+        spawned_any = true;
     }
     // SAB 的 18 行静态行（先建出来，内容每帧填）。和积分榜一样一次性建满。
     let mut sab_rows = st.lock().unwrap().sab_rows;
@@ -1659,6 +1766,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
                 s.dirty = true;
             }
         }
+        spawned_any = true;
     }
     // 积分榜页面本体（含 scroll_view）。建不出也不影响对阵页。
     if !ctx.ui_exists(&format!("{shell}.an")) {
@@ -1668,6 +1776,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         // —— 用户看到的就是「面板点了没反应、关不掉、也切不了页」，而反馈存档
         // 里连一行诊断都没有。用户报的故障正是这个形状。
         let _ = po_spawn_tree(ctx, &shell, &an_page_src());
+        spawned_any = true;
     }
     // 16 张卡各自是一棵子树。每帧只建 3 棵（一整帧建 16 棵会让画面卡一下），
     // 用 `rows` 记录建到第几张。
@@ -1711,6 +1820,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
             let _ = po_spawn_tree(ctx, &an_pages, &an_row_src(i));
         }
         st.lock().unwrap().an_rows = end;
+        spawned_any = true;
     }
     // 资格赛两块小榜（年总页右栏下半部）。节点很轻（12 行 × 3 个 label），
     // 一次建满，不进 `PoState` 计数。
@@ -1725,6 +1835,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
                 };
                 if !ctx.ui_exists(&probe) {
                     let _ = po_spawn_tree(ctx, &qual, &qual_row_src(col, i));
+                    spawned_any = true;
                 }
             }
         }
@@ -1732,6 +1843,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
     // 年总 7 人大名单与大师轮换页（page == 3）。
     if !ctx.ui_exists(&format!("{shell}.rot")) {
         let _ = po_spawn_tree(ctx, &shell, &rot_page_src());
+        spawned_any = true;
     }
     let mut rot_p_rows = st.lock().unwrap().rot_p_rows;
     if rot_p_rows >= ROT_PLAYER_SLOTS && !ctx.ui_exists(&format!("{shell}.rot.pbtn0")) {
@@ -1748,6 +1860,7 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         if s.open {
             s.dirty = true;
         }
+        spawned_any = true;
     }
     let mut rot_d_rows = st.lock().unwrap().rot_d_rows;
     if rot_d_rows >= ROT_D8_SLOTS && !ctx.ui_exists(&format!("{shell}.rot.drow0.dname")) {
@@ -1764,24 +1877,44 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         if s.open {
             s.dirty = true;
         }
+        spawned_any = true;
     }
+    // 荣誉殿堂页（page == 4）与历届荣誉墙 24 行。
+    if !ctx.ui_exists(&format!("{shell}.hon")) {
+        let _ = po_spawn_tree(ctx, &shell, &hon_page_src());
+        st.lock().unwrap().hon_hist_rows = 0;
+        spawned_any = true;
+    }
+    let hon_contents = format!("{shell}.hon.hlist.contents");
+    if ctx.ui_exists(&hon_contents) {
+        let mut hon_rows = st.lock().unwrap().hon_hist_rows;
+        if hon_rows >= HON_HIST_SLOTS && !ctx.ui_exists(&format!("{hon_contents}.hev0.title")) {
+            hon_rows = 0;
+            st.lock().unwrap().hon_hist_rows = 0;
+        }
+        if hon_rows < HON_HIST_SLOTS {
+            let end = (hon_rows + 8).min(HON_HIST_SLOTS);
+            for i in hon_rows..end {
+                let _ = po_spawn_tree(ctx, &hon_contents, &hon_hist_row_src(i));
+            }
+            let mut s = st.lock().unwrap();
+            s.hon_hist_rows = end;
+            if s.open {
+                s.dirty = true;
+            }
+            spawned_any = true;
+        }
+    }
+    if rows_before_end_changed(st, rows0) {
+        spawned_any = true;
+    }
+    } // end `if need_audit || !all_built`
 
-    // **免费探针：节点被换成同路径的新对象**。
-    //
-    // 实测（2026-11-25）：`rebuilds` 1→3 证明引擎会在运行中重建 UI 树。那些被
-    // 观察到「消失」的情况我们已经能处理；但**路径一直存在、对象被换掉**的情况
-    // 看不见 —— `ui_exists` 只答「这个路径有没有节点」，不区分是不是原来那个。
-    // 那正是「面板开着、× / 页签 / 空白处全都没反应」的形态：`bound` 里记着
-    // 「已绑定」，可绑的是已经死掉的旧对象。
-    //
-    // 探针利用一个本来就要做的动作：我们每帧都把根节点设成 `open`（下一行）。
-    // 若**上一帧设过**可见性，而这一帧读回来对不上，说明节点换了（新节点会
-    // 回到 `PO_ROOT_SRC` 里的默认 `visible: false`）。代价是一次 `ui_visible`
-    // —— 比无条件重绑 5 个按钮便宜得多，也不额外占内存。
-    //
-    // 只在面板开着时检查：关着的时候我们自己每帧设的就是 false，没有信息量。
-    let open = st.lock().unwrap().open;
-    let claimed = st.lock().unwrap().visible_set;
+    let (open, claimed, page_now, applied_now) = {
+        let s = st.lock().unwrap();
+        (s.open, s.visible_set, s.page, s.applied_page)
+    };
+    let mut swapped_now = false;
     if open && claimed && po_root_was_swapped(ctx.ui_visible(PO_UI_PATH)) {
         // 明确证据：设过 true，读回 false ⇒ 这个节点不是我们设过的那个。
         po_log_file("root node swapped (visible reset) — rebinding panel");
@@ -1789,13 +1922,23 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         s.bound.clear();
         s.swapped = s.swapped.saturating_add(1);
         s.visible_set = false;
-        drop(s);
+        s.applied_page = None;
+        s.page_sigs = Default::default();
+        s.header_po_sig.clear();
+        s.dirty = true;
+        swapped_now = true;
     }
-    let set_ok = ctx.ui_set_visible(PO_UI_PATH, open);
-    st.lock().unwrap().visible_set = open && set_ok;
-    // 页签决定哪一页可见；刚建好页签时必须应用一次，否则两页会同时显示/都隐藏。
-    if open {
+    if !claimed || swapped_now || !open {
+        let set_ok = ctx.ui_set_visible(PO_UI_PATH, open);
+        st.lock().unwrap().visible_set = open && set_ok;
+    }
+    // 仅在切页 / 刚打开 / 有新子树建出或根被替换时应用页签可见性（不再 60 FPS 无意义刷 43 次 UI FFI）。
+    if open && (applied_now != Some(page_now) || spawned_any || swapped_now) {
         po_apply_page(ctx, st);
+        let mut s = st.lock().unwrap();
+        s.applied_page = Some(page_now);
+        s.page_sigs[(page_now as usize).min(4)].clear();
+        s.dirty = true;
     }
     // 面板自检：把「节点到底建出来没有」落盘到日志文件。
     //
@@ -1873,10 +2016,11 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
         let tabs_missing = !ctx.ui_exists(SAB_TAG_PATH)
             && !ctx.ui_exists(AN_TAG_PATH)
             && !ctx.ui_exists(AN_TAG_PO_PATH)
-            && !ctx.ui_exists(ROT_TAG_PATH);
+            && !ctx.ui_exists(ROT_TAG_PATH)
+            && !ctx.ui_exists(HON_TAG_PATH);
         let stale = st.lock().unwrap().bound.iter().any(|p| p.contains(".header."));
         if tabs_missing && stale && ctx.ui_exists(PO_UI_PATH) {
-            // 先摘掉面板外壳（含 header / 四页 / 卡片），下一帧从零重建。
+            // 先摘掉面板外壳（含 header / 五页 / 卡片），下一帧从零重建。
             po_log_file("ui rebuilt by engine — respawning panel");
             let mut s = st.lock().unwrap();
             s.bound.clear();
@@ -1885,6 +2029,10 @@ pub(crate) fn po_ensure_ui(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>)
             s.sab_rows = 0;
             s.rot_p_rows = 0;
             s.rot_d_rows = 0;
+            s.hon_hist_rows = 0;
+            s.applied_page = None;
+            s.page_sigs = Default::default();
+            s.header_po_sig.clear();
             s.dirty = true;
             drop(s);
             let shell = format!("{PO_UI_PATH}.panel");
@@ -2231,7 +2379,7 @@ pub(crate) fn po_bind_tab(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>, 
     });
 }
 
-/// 按 `page` 切换四页（0 = SAB / 1 = 积分榜 / 2 = 对阵 / 3 = 年总大名单）的可见性。
+/// 按 `page` 切换五页（0 = SAB / 1 = 积分榜 / 2 = 对阵 / 3 = 年总大名单 / 4 = 荣誉殿堂）的可见性。
 pub(crate) fn po_apply_page(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>) {
     let page = st.lock().unwrap().page;
     let shell = format!("{PO_UI_PATH}.panel");
@@ -2243,6 +2391,9 @@ pub(crate) fn po_apply_page(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>
     }
     if ctx.ui_exists(&format!("{shell}.rot")) {
         let _ = ctx.ui_set_visible(&format!("{shell}.rot"), page == 3);
+    }
+    if ctx.ui_exists(&format!("{shell}.hon")) {
+        let _ = ctx.ui_set_visible(&format!("{shell}.hon"), page == 4);
     }
     for slot in 0..PO_ROWS {
         let p = format!("{shell}.r{slot}");
@@ -2256,6 +2407,7 @@ pub(crate) fn po_apply_page(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>
         (AN_TAG_PATH, 1),
         (AN_TAG_PO_PATH, 2),
         (ROT_TAG_PATH, 3),
+        (HON_TAG_PATH, 4),
     ] {
         let src = if page == p {
             "btn: { color: #124f43ff; } text: { color: #f4fffcff; }"
@@ -2264,16 +2416,73 @@ pub(crate) fn po_apply_page(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>
         };
         let _ = ctx.ui_set_properties(path, src);
     }
-    let _ = ctx.ui_set_text(&format!("{shell}.header.sub"), po_sub_text(page));
+    let round = po_read_sab_round(ctx);
+    let _ = ctx.ui_set_text(SAB_TAG_PATH, sab_tab_label(round));
+    let sub_txt = if page == 0 {
+        sab_sub_text(round)
+    } else {
+        po_sub_text(page)
+    };
+    let _ = ctx.ui_set_text(&format!("{shell}.header.sub"), sub_txt);
 }
 
-/// 面板副标题：四页各一句，讲清当前这页在看什么。
+/// 常规赛 SAB 页签按钮文字：第一轮显示「常规赛分组」，第二/三轮显示「常规赛 SAB」。
+pub(crate) fn sab_tab_label(round: u8) -> &'static str {
+    if round == 1 {
+        "常规赛分组"
+    } else {
+        "常规赛 SAB"
+    }
+}
+
+/// 常规赛三列列头文字：第一轮显示「一组 / 二组 / 三组」，第二/三轮显示「S 组 / A 组 / B 组」。
+pub(crate) fn sab_col_headers(round: u8) -> [&'static str; 3] {
+    if round == 1 {
+        ["一组", "二组", "三组"]
+    } else {
+        ["S 组", "A 组", "B 组"]
+    }
+}
+
+/// 常规赛面板副标题：按三轮真实赛制动态说明升降级 / 卡位赛 / 季后赛出线线。
+pub(crate) fn sab_sub_text(round: u8) -> &'static str {
+    match round {
+        1 => "第一轮抽签分组（18 队三组单循环）：绿 = 1-2 名进 S 组，蓝 = 3-4 名进 A 组，灰 = 5-6 名落入 B 组。",
+        2 => "第二轮 SAB 单循环（按首轮名次重分）：绿 = S1-4 稳留 S 组，橙 = S5-6 / A1-2（S/A 卡位赛 BO7），蓝 = A5-6 / B1-2（A/B 卡位赛 BO7）。",
+        _ => "第三轮 SAB 单循环（季后赛定档）：绿 = S1-4 胜者组，蓝 = S5-6 与 A1-4 败者组，灰 = A5-6 与 B 组无缘季后赛。",
+    }
+}
+
+/// 常规赛排名配色：随第一/二/三轮真实出线/卡位线动态变化。
+pub(crate) fn sab_rank_color(round: u8, group: &str, rank: i64) -> &'static str {
+    match round {
+        1 => match rank {
+            1 | 2 => "#37d5b3ff",
+            3 | 4 => "#60a5faff",
+            _ => "#6b7280ff",
+        },
+        2 => match (group, rank) {
+            ("S", 1..=4) => "#37d5b3ff",
+            ("S", 5 | 6) | ("A", 1 | 2) => "#f59e0bff",
+            ("A", 5 | 6) | ("B", 1 | 2) => "#60a5faff",
+            _ => "#6b7280ff",
+        },
+        _ => match (group, rank) {
+            ("S", 1..=4) => "#37d5b3ff",
+            ("S", 5 | 6) | ("A", 1..=4) => "#60a5faff",
+            _ => "#6b7280ff",
+        },
+    }
+}
+
+/// 面板副标题：五页各一句，讲清当前这页在看什么。
 pub(crate) fn po_sub_text(page: u8) -> &'static str {
     match page {
-        0 => "常规赛：S/A/B 三组单循环，每组 10 队（6 真队 + 4 挂名）。绿 = 组内前 2 进胜者组，灰 = 5/6 名掉卡位赛。",
+        0 => sab_sub_text(3),
         1 => "年总积分 = 春季赛 + 挑战者杯 + 夏季赛；前 8 直进年总（每组 2 支、榜一榜二避战），9-20 进资格赛。",
         3 => "年总大名单与大师轮换：16 强锁 7 人名单（首场开赛前可调）；直进 8 强在年总小组赛每场 BO5 全员均须登场。",
-        _ => "季后赛：16 场 BO7 · S/A 合流 · 四个比赛周（R1 → R2 → R3/R4 → 决赛周）",
+        4 => "荣誉殿堂：常规赛全 18 队加权最佳阵容与五大分路王、季后赛全 15 场荣誉、历届荣誉墙与颁奖盛典重播。",
+        _ => "季后赛：15 场 BO7 · S/A 合流 · 四个比赛周（R1 → R2 → R3/R4 → 决赛周）",
     }
 }
 
@@ -2891,16 +3100,19 @@ pub(crate) struct SabRow {
     pub(crate) set_lose: i64,
 }
 
-/// 解析服务端发布的 SAB 积分。首行 `v1` 跳过。
-/// 服务端已按 S→A→B、组内名次排好序，这里保持原序。
-pub(crate) fn po_read_sab(ctx: &StableClient<'_>) -> Vec<SabRow> {
-    let Some(board) = ctx.save_get_string(SAB_BOARD_KEY) else {
-        return Vec::new();
-    };
+/// 纯函数：解析服务端 `kpl_sab_board`（支持 `v2\t<round>` 与向下兼容旧 `v1`），返回 `(round, rows)`。
+pub(crate) fn parse_sab_board(board: &str) -> (u8, Vec<SabRow>) {
+    let mut round: u8 = 3;
     let mut out = Vec::new();
     for (n, line) in board.lines().enumerate() {
         if n == 0 {
-            continue; // v1
+            let mut parts = line.split('\t');
+            if parts.next() == Some("v2") {
+                if let Some(r) = parts.next().and_then(|s| s.trim().parse::<u8>().ok()) {
+                    round = r.clamp(1, 3);
+                }
+            }
+            continue;
         }
         let f: Vec<&str> = line.split('\t').collect();
         if f.len() < 7 {
@@ -2917,7 +3129,143 @@ pub(crate) fn po_read_sab(ctx: &StableClient<'_>) -> Vec<SabRow> {
             set_lose: f[6].parse().unwrap_or(0),
         });
     }
-    out
+    (round, out)
+}
+
+/// 读取当前常规赛轮次（1 / 2 / 3）；无数据或旧版 `v1` 默认按 3 处理。
+pub(crate) fn po_read_sab_round(ctx: &StableClient<'_>) -> u8 {
+    ctx.save_get_string(SAB_BOARD_KEY)
+        .map(|b| parse_sab_board(&b).0)
+        .unwrap_or(3)
+}
+
+/// 解析服务端发布的 SAB 积分（含轮次号）。
+pub(crate) fn po_read_sab(ctx: &StableClient<'_>) -> (u8, Vec<SabRow>) {
+    let Some(board) = ctx.save_get_string(SAB_BOARD_KEY) else {
+        return (3, Vec::new());
+    };
+    parse_sab_board(&board)
+}
+
+/// 原生 `rank.ui` 中国页分组徽标源（位于 `#league.#header.#team` 右半空白区，不遮挡任何列头与下拉框）。
+pub(crate) const RANK_BADGE_SRC: &str = r#"
+kpl_grp_badge:color {
+  x: 248px;
+  y: 66px;
+  width: 210px;
+  height: 28px;
+  color: #124f43ee;
+  rounding: Uniform { rounding: 8; }
+  ignore_event: true;
+  visible: false;
+
+  #text:label {
+    @"asset/base/style/main#bold_label";
+    x: 0px;
+    y: 0px;
+    width: 210px;
+    height: 28px;
+    size: 14;
+    color: #7fffe2ff;
+    align_x: Center;
+    align_y: Center;
+    text: "";
+    ignore_event: true;
+  }
+}
+"#;
+
+/// 纯函数：根据轮次与分组代号生成 `rank.ui` 中国页分组徽标文字。
+pub(crate) fn rank_group_badge_label(round: u8, group: &str) -> &'static str {
+    match (round, group) {
+        (1, "S") => "KPL 第一轮 · 一组",
+        (1, "A") => "KPL 第一轮 · 二组",
+        (1, "B") => "KPL 第一轮 · 三组",
+        (_, "S") => "KPL · S 组",
+        (_, "A") => "KPL · A 组",
+        (_, "B") => "KPL · B 组",
+        _ => "",
+    }
+}
+
+/// 在原生排名页（`main.top.right.rank`）选中「中国」（`tab5`）且处于常规赛积分榜视图时，
+/// 通过当前表格内可见的真队自动识别并显示分组徽标（一组/二组/三组 或 S/A/B 组），
+/// 解决全 `div0` 联赛在原生下拉框标题雷同的分辨问题。
+pub(crate) fn po_tick_rank_badge(ctx: &mut StableClient<'_>, st: &Arc<Mutex<PoState>>) {
+    const RANK_ROOT: &str = "main.top.right.rank";
+    const BADGE_PATH: &str = "main.top.right.rank.kpl_grp_badge";
+    if !ctx.ui_exists(RANK_ROOT) {
+        let mut s = st.lock().unwrap();
+        if !s.rank_badge_text.is_empty() {
+            s.rank_badge_text.clear();
+        }
+        return;
+    }
+    let frames = st.lock().unwrap().frames;
+    if frames % 6 != 0 {
+        return;
+    }
+    let cn_selected = ctx.ui_selectable_selected("main.top.right.rank.tabs.tab5") == Some(true);
+    let league_vis = ctx.ui_visible("main.top.right.rank.league") == Some(true);
+    if !cn_selected || !league_vis {
+        if ctx.ui_exists(BADGE_PATH) && ctx.ui_visible(BADGE_PATH) == Some(true) {
+            let _ = ctx.ui_set_visible(BADGE_PATH, false);
+        }
+        let mut s = st.lock().unwrap();
+        if !s.rank_badge_text.is_empty() {
+            s.rank_badge_text.clear();
+        }
+        return;
+    }
+    let (round, sab_rows) = po_read_sab(ctx);
+    let mut name_to_group: HashMap<String, &str> = HashMap::with_capacity(sab_rows.len());
+    for r in &sab_rows {
+        if let Some(nm) = ctx.team_name(r.team) {
+            let g = match r.group.as_str() {
+                "S" => "S",
+                "A" => "A",
+                "B" => "B",
+                _ => continue,
+            };
+            name_to_group.insert(nm, g);
+        }
+    }
+    let mut detected: Option<&str> = None;
+    let kids = ctx.ui_child_names("main.top.right.rank.league");
+    for kid in kids {
+        if kid == "header" {
+            continue;
+        }
+        let tpath = format!("main.top.right.rank.league.{kid}.data.team.text");
+        if let Some(txt) = ctx.ui_text(&tpath) {
+            if let Some(&g) = name_to_group.get(txt.trim()) {
+                detected = Some(g);
+                break;
+            }
+        }
+    }
+    let label = detected.map(|g| rank_group_badge_label(round, g)).unwrap_or("");
+    if label.is_empty() {
+        if ctx.ui_exists(BADGE_PATH) && ctx.ui_visible(BADGE_PATH) == Some(true) {
+            let _ = ctx.ui_set_visible(BADGE_PATH, false);
+        }
+        st.lock().unwrap().rank_badge_text.clear();
+        return;
+    }
+    if !ctx.ui_exists(BADGE_PATH) {
+        let _ = po_spawn_tree(ctx, RANK_ROOT, RANK_BADGE_SRC);
+        st.lock().unwrap().rank_badge_text.clear();
+    }
+    if !ctx.ui_exists(BADGE_PATH) {
+        return;
+    }
+    let need_update = st.lock().unwrap().rank_badge_text != label
+        || ctx.ui_visible(BADGE_PATH) != Some(true);
+    if need_update {
+        let _ = ctx.ui_set_text(&format!("{BADGE_PATH}.text"), label);
+        let _ = ctx.ui_set_visible(BADGE_PATH, true);
+        st.lock().unwrap().rank_badge_text = label.to_string();
+    }
 }
 
 /// 组名 → 列号（S=0 / A=1 / B=2）。
@@ -2942,7 +3290,16 @@ pub(crate) fn sab_col(group: &str, rank: i64) -> Option<usize> {
 /// 两组整体上移，A 组的战绩显示在 S 组那一列里 —— 看上去完全正常，只是错位。
 pub(crate) fn po_redraw_sab(ctx: &mut StableClient<'_>) {
     let shell = format!("{PO_UI_PATH}.panel");
-    let rows = po_read_sab(ctx);
+    let (round, rows) = po_read_sab(ctx);
+    let headers = sab_col_headers(round);
+    for (i, hdr) in headers.iter().enumerate() {
+        let hp = format!("{shell}.sab.colhead{i}.gname");
+        if ctx.ui_exists(&hp) {
+            let _ = ctx.ui_set_text(&hp, hdr);
+        }
+    }
+    let _ = ctx.ui_set_text(SAB_TAG_PATH, sab_tab_label(round));
+    let _ = ctx.ui_set_text(&format!("{shell}.header.sub"), sab_sub_text(round));
     let mut filled = [false; SAB_TOTAL_ROWS];
     for r in &rows {
         let rank: i64 = r.rank.parse().unwrap_or(-1);
@@ -2965,12 +3322,8 @@ pub(crate) fn po_redraw_sab(ctx: &mut StableClient<'_>) {
             &format!("{base}.set"),
             &format!("{}-{}", r.set_win, r.set_lose),
         );
-        // 组内前 2 名（进胜者组）标绿，第 5/6 名（掉卡位赛）标灰。
-        let color = match rank {
-            1 | 2 => "#37d5b3ff",
-            5 | 6 => "#6b7280ff",
-            _ => "#8a93a6ff",
-        };
+        // 按当前常规赛轮次（一/二/三轮）真实升降级/卡位赛/季后赛出线线上色。
+        let color = sab_rank_color(round, &r.group, rank);
         let _ = ctx.ui_set_properties(
             &format!("{base}.rank"),
             &format!("label {{ @\"asset/base/style/main#label\"; color: {color}; }}"),
@@ -2997,58 +3350,155 @@ pub(crate) fn po_redraw_sab(ctx: &mut StableClient<'_>) {
     }
 }
 
+pub(crate) fn rows_before_end_changed(st: &Arc<Mutex<PoState>>, rows0: usize) -> bool {
+    let s = st.lock().unwrap();
+    s.rows != rows0
+        || s.rows < PO_ROWS
+        || s.an_rows < AN_MAX_ROWS
+        || s.sab_rows < SAB_TOTAL_ROWS
+        || s.hon_hist_rows < HON_HIST_SLOTS
+}
+
 pub(crate) fn po_redraw(ctx: &mut StableClient<'_>, page: u8, st: &Arc<Mutex<PoState>>) {
     let shell = format!("{PO_UI_PATH}.panel");
-    po_redraw_sab(ctx);
-    po_redraw_annual(ctx);
-    po_redraw_qual(ctx, st);
-    po_redraw_rot(ctx, st);
-    // 副标题跟着当前页走，三种赛制阶段各一句话。
-    let _ = ctx.ui_set_text(&format!("{shell}.header.sub"), po_sub_text(page));
-    let board = ctx.save_get_string(PO_BOARD_KEY).unwrap_or_default();
-    let done = board
-        .lines()
-        .skip(1)
-        .filter(|l| l.split('\t').nth(4).and_then(|v| v.parse::<i64>().ok()).map_or(false, |v| v >= 0))
-        .count();
-    let state = if board.is_empty() {
-        "季后赛尚未开始（45 场常规赛打完后生成 16 场对阵）".to_string()
+    let p_idx = (page as usize).min(4);
+    // 顶栏季后赛进度条仅在 `kpl_po_board` 变化时刷新。
+    let po_board = ctx.save_get_string(PO_BOARD_KEY).unwrap_or_default();
+    let header_sig = if po_board.is_empty() {
+        "<empty>"
     } else {
-        format!("共 16 场 · 已结束 {done} 场 · 全部 BO7")
+        po_board.as_str()
     };
-    let _ = ctx.ui_set_text(&format!("{shell}.header.state"), &state);
-    let cards: Vec<PoCard> = board
-        .lines()
-        .skip(1)
-        .take(PO_ROWS)
-        .filter_map(|l| po_read_card(ctx, l))
-        .collect();
-    for slot in 0..PO_ROWS {
-        let base = format!("{shell}.r{slot}");
-        let Some(c) = cards.get(slot) else {
-            // 新赛季还没生成对阵：不留上一届的旧卡片。
-            let _ = ctx.ui_set_visible(&base, false);
-            continue;
+    let header_changed = st.lock().unwrap().header_po_sig != header_sig;
+    if header_changed {
+        let total_po = po_board
+            .lines()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .count()
+            .max(15);
+        let done = po_board
+            .lines()
+            .skip(1)
+            .filter(|l| {
+                l.split('\t')
+                    .nth(4)
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .map_or(false, |v| v >= 0)
+            })
+            .count();
+        let state = if po_board.is_empty() {
+            "季后赛尚未开始（45 场常规赛打完后生成 15 场对阵）".to_string()
+        } else {
+            format!("共 {total_po} 场 · 已结束 {done} 场 · 全部 BO7")
         };
-        // 可见性归页签管（`po_apply_page`），这里只填内容 —— 否则在积分榜页
-        // 上重绘会把对阵卡片又点亮一遍，两页内容叠在一起。
-        let _ = ctx.ui_set_text(&format!("{base}.tag"), &c.tag);
-        let _ = ctx.ui_set_text(&format!("{base}.date"), &c.date);
-        for i in 0..2 {
-            let side = format!("{base}.team{i}");
-            let _ = ctx.ui_set_text(&format!("{side}.name"), &c.t[i]);
-            let _ = ctx.ui_set_text(&format!("{side}.score"), &c.s[i]);
-            // 原生卡片里队徽是 logo_slot 的 image 子节点（槽提供深色圆角底）。
-            let lpath = format!("{side}.logo_slot.logo");
-            match &c.logo[i] {
-                Some(l) => {
-                    let _ = ctx.ui_set_team_logo(&lpath, l);
-                    let _ = ctx.ui_set_visible(&lpath, true);
-                }
-                None => {
-                    let _ = ctx.ui_set_visible(&lpath, false);
+        let _ = ctx.ui_set_text(&format!("{shell}.header.state"), &state);
+        st.lock().unwrap().header_po_sig = header_sig.to_string();
+    }
+
+    // 仅重绘当前激活页，且按数据源签名跳过无变化刷新（1 秒周期刷新无变化时 0 UI 写入）。
+    match page {
+        0 => {
+            let sig = format!(
+                "{}|{}",
+                st.lock().unwrap().sab_rows,
+                ctx.save_get_string(SAB_BOARD_KEY).unwrap_or_default()
+            );
+            if st.lock().unwrap().page_sigs[p_idx] == sig {
+                return;
+            }
+            po_redraw_sab(ctx);
+            st.lock().unwrap().page_sigs[p_idx] = sig;
+        }
+        1 => {
+            let (an_r, bmsg, bpend) = {
+                let s = st.lock().unwrap();
+                (s.an_rows, s.brk_msg.clone(), s.brk_pending)
+            };
+            let sig = format!(
+                "{an_r}|{bpend}|{bmsg}|{}|{}|{}",
+                ctx.save_get_string(ANNUAL_BOARD_KEY).unwrap_or_default(),
+                ctx.save_get_string(QUAL_BOARD_KEY).unwrap_or_default(),
+                ctx.save_get_string(BREAKER_BOARD_KEY).unwrap_or_default(),
+            );
+            if st.lock().unwrap().page_sigs[p_idx] == sig {
+                return;
+            }
+            po_redraw_annual(ctx);
+            po_redraw_qual(ctx, st);
+            st.lock().unwrap().page_sigs[p_idx] = sig;
+        }
+        3 => {
+            let (rp, rd, rmsg, rpend) = {
+                let s = st.lock().unwrap();
+                (s.rot_p_rows, s.rot_d_rows, s.rot_msg.clone(), s.rot_pending)
+            };
+            let sig = format!(
+                "{rp}|{rd}|{rpend}|{rmsg}|{}|{}",
+                ctx.save_get_string(ROT_BOARD_KEY).unwrap_or_default(),
+                ctx.save_get_string(BAN5_MODE_KEY).unwrap_or_default(),
+            );
+            if st.lock().unwrap().page_sigs[p_idx] == sig {
+                return;
+            }
+            po_redraw_rot(ctx, st);
+            st.lock().unwrap().page_sigs[p_idx] = sig;
+        }
+        4 => {
+            let (hr, hm, hsel) = {
+                let s = st.lock().unwrap();
+                (s.hon_hist_rows, s.hon_mode, s.hon_sel_id.clone())
+            };
+            let sig = format!(
+                "{hr}|{hm}|{hsel}|{}",
+                ctx.save_get_string(HONOR_BOARD_KEY).unwrap_or_default(),
+            );
+            if st.lock().unwrap().page_sigs[p_idx] == sig {
+                return;
+            }
+            po_redraw_honors(ctx, st);
+            st.lock().unwrap().page_sigs[p_idx] = sig;
+        }
+        _ => {
+            let sig = format!("{}|{}", st.lock().unwrap().rows, po_board);
+            if st.lock().unwrap().page_sigs[p_idx] == sig {
+                return;
+            }
+            let cards: Vec<PoCard> = po_board
+                .lines()
+                .skip(1)
+                .take(PO_ROWS)
+                .filter_map(|l| po_read_card(ctx, l))
+                .collect();
+            for slot in 0..PO_ROWS {
+                let base = format!("{shell}.r{slot}");
+                let Some(c) = cards.get(slot) else {
+                    // 新赛季还没生成对阵：不留上一届的旧卡片。
+                    let _ = ctx.ui_set_visible(&base, false);
+                    continue;
+                };
+                // 当前必定处于季后赛对阵页（page == 2），卡片数增长时恢复对应槽位可见。
+                let _ = ctx.ui_set_visible(&base, true);
+                let _ = ctx.ui_set_text(&format!("{base}.tag"), &c.tag);
+                let _ = ctx.ui_set_text(&format!("{base}.date"), &c.date);
+                for i in 0..2 {
+                    let side = format!("{base}.team{i}");
+                    let _ = ctx.ui_set_text(&format!("{side}.name"), &c.t[i]);
+                    let _ = ctx.ui_set_text(&format!("{side}.score"), &c.s[i]);
+                    // 原生卡片里队徽是 logo_slot 的 image 子节点（槽提供深色圆角底）。
+                    let lpath = format!("{side}.logo_slot.logo");
+                    match &c.logo[i] {
+                        Some(l) => {
+                            let _ = ctx.ui_set_team_logo(&lpath, l);
+                            let _ = ctx.ui_set_visible(&lpath, true);
+                        }
+                        None => {
+                            let _ = ctx.ui_set_visible(&lpath, false);
+                        }
+                    }
                 }
             }
+            st.lock().unwrap().page_sigs[p_idx] = sig;
         }
     }
 }

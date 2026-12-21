@@ -38,63 +38,135 @@ pub(crate) fn slot_winner_loser(
     Some((w, l))
 }
 
-/// 引擎原生 **6 队双败**季后赛的最终名次 1..6。
+/// 纯逻辑：从季后赛每场 `(winner, loser)` 推出前 6 名（支持 0.8.0 种子双败 / 0.6.5 旧双败 / 单败淘汰）。
 ///
-/// 语义已被引擎自己的未打槽位引用证实（2026-11-24 实测 dump，见
-/// `kpl_sab_cups.txt` 夏季赛容器）：
-///   slot0 = 1v4、slot1 = 2v3、slot2 = 6v(负 slot0)、slot3 = 5v(负 slot1)、
-///   slot4 = 胜0 胜1、slot5 = 胜2 胜3、slot6 = 负4 胜5、slot7 = 胜4 胜6
-/// 于是：
-///   1 = 胜 slot7，2 = 负 slot7，3 = 负 slot6，4 = 负 slot5，
-///   5/6 = 负 slot2、负 slot3（同档，按 slot 顺序）。这 6 队必互不相同。
-pub(crate) fn engine6_ranking(ctx: &StableServerCtx<'_>, slots: &[usize]) -> Option<Vec<usize>> {
-    if slots.len() < 8 {
+/// - **0.8.0 种子双败（`seeded == Some(true)`，默认 8 场）**：
+///   `slot0/slot1` 为首轮单败（负者即第 5/6 名），`slot2/slot3` 为 1/2 名进场的胜者组 R2（负者掉败者组），
+///   `slot4` 胜者组决赛，`slot5` 败者组 R1（负者第 4），`slot6` 败者组决赛（负者第 3），`slot7` 总决赛（胜 1 负 2）。
+///   故前 6 名 = `[w7, l7, l6, l5, l0, l1]`。
+/// - **0.6.5/0.7.0 旧双败（`seeded == Some(false)`，8 场）**：
+///   `slot0=1v4`、`slot1=2v3`、`slot2=6vL0`、`slot3=5vL1`、`slot4=W0vW1`、`slot5=W2vW3`、`slot6=L4vW5`、`slot7=W4vW6`。
+///   故前 6 名 = `[w7, l7, l6, l5, l2, l3]`。
+///   注意两套拓扑的 5/6 槽位天然互斥（0.8.0 的 `l2/l3` 必定进败者组与前 4 重合；旧版的 `l0/l1` 必定进 `slot2/slot3`），
+///   因此即使字段缺失也能无歧义自动识别。
+/// - **单败淘汰制（`3 <= len < 8`，如 6 队单败 5 场）**：
+///   传入按时间序排好的结果；末场胜者 = 第 1 名，末场负者 = 第 2 名，其余参赛队按最后出场序降序排列。
+pub(crate) fn engine6_ranking_pure(
+    results: &[(usize, usize)],
+    seeded: Option<bool>,
+) -> Option<Vec<usize>> {
+    if results.is_empty() || results.iter().any(|&(w, l)| w == l) {
         return None;
     }
-    let (w7, l7) = slot_winner_loser(ctx, slots, 7)?;
-    let (_, l6) = slot_winner_loser(ctx, slots, 6)?;
-    let (_, l5) = slot_winner_loser(ctx, slots, 5)?;
-    let (_, l2) = slot_winner_loser(ctx, slots, 2)?;
-    let (_, l3) = slot_winner_loser(ctx, slots, 3)?;
-    let out = vec![w7, l7, l6, l5, l2, l3];
-    // ⚠️ 不能要求 `t > 0`：T1 的 team id 就是 0（实测 dump `#1 T1 (0)`）。
-    // 用「6 个名次互不相同」作为唯一校验。
-    let mut seen = HashSet::new();
-    if !out.iter().all(|t| seen.insert(*t)) {
+    let all_distinct = |v: &[usize]| -> bool {
+        let mut seen = HashSet::with_capacity(v.len());
+        v.iter().all(|t| seen.insert(*t))
+    };
+    if results.len() >= 8 {
+        let (w7, l7) = results[7];
+        let (_, l6) = results[6];
+        let (_, l5) = results[5];
+        let (_, l2) = results[2];
+        let (_, l3) = results[3];
+        let (_, l0) = results[0];
+        let (_, l1) = results[1];
+        let cand_seeded = vec![w7, l7, l6, l5, l0, l1];
+        let cand_legacy = vec![w7, l7, l6, l5, l2, l3];
+        let (first, second) = match seeded {
+            Some(false) => (cand_legacy, cand_seeded),
+            _ => (cand_seeded, cand_legacy),
+        };
+        if all_distinct(&first) {
+            return Some(first);
+        }
+        if all_distinct(&second) {
+            return Some(second);
+        }
+        return None;
+    }
+    // 单败淘汰制（如 6 队单败 5 场、4 队单败 3 场）：按淘汰轮次倒序定名次。
+    if results.len() < 3 {
+        return None;
+    }
+    let &(champ, runner_up) = results.last()?;
+    let mut loss_cnt: HashMap<usize, u32> = HashMap::new();
+    let mut elim_at: HashMap<usize, usize> = HashMap::new();
+    let mut participants: HashSet<usize> = HashSet::new();
+    for (ord, &(w, l)) in results.iter().enumerate() {
+        participants.insert(w);
+        participants.insert(l);
+        *loss_cnt.entry(l).or_insert(0) += 1;
+        elim_at.insert(l, ord);
+    }
+    if loss_cnt.get(&champ).copied().unwrap_or(0) != 0 {
+        return None;
+    }
+    let mut others: Vec<(usize, usize)> = Vec::new();
+    for &t in &participants {
+        if t == champ || t == runner_up {
+            continue;
+        }
+        others.push((*elim_at.get(&t)?, t));
+    }
+    others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut out = Vec::with_capacity(participants.len());
+    out.push(champ);
+    out.push(runner_up);
+    out.extend(others.into_iter().map(|(_, t)| t));
+    if !all_distinct(&out) {
         return None;
     }
     Some(out)
 }
 
-/// 大师赛（挑战者杯）最终名次 1..8。
+/// 引擎原生联赛季后赛的最终名次（兼容 0.8.0 种子双败 / 0.6.5 旧双败 / 单败淘汰）。
+pub(crate) fn engine6_ranking(
+    ctx: &StableServerCtx<'_>,
+    cid: usize,
+    slots: &[usize],
+) -> Option<Vec<usize>> {
+    if slots.len() < 3 {
+        return None;
+    }
+    let seeded = ctx
+        .record_get_json(RecordKindV1::LeagueCompetition, cid, "seeded_double_elimination")
+        .and_then(|s| match s.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        });
+    let ordered: Vec<usize> = if slots.len() >= 8 {
+        slots.to_vec()
+    } else {
+        // 单败淘汰制按时间序排列，确保末场为总决赛、半决赛晚于首轮。
+        let mut v = slots.to_vec();
+        v.sort_by_key(|&m| (match_date(ctx, m), m));
+        v
+    };
+    let mut res = Vec::with_capacity(ordered.len());
+    for k in 0..ordered.len() {
+        res.push(slot_winner_loser(ctx, &ordered, k)?);
+    }
+    engine6_ranking_pure(&res, seeded)
+}
+
+/// 大师赛（挑战者杯）最终名次 1..8（兼容 8 强双败 14 场 与 8 强单败 7 场）。
 ///
-/// 大师赛不是「8 个固定槽位」的联赛季后赛，而是一个 `TournamentCompetition`：
-/// 4 组 × 4 队小组赛（24 场）→ 8 强双败淘汰赛（14 场 `tournament_matches`）。
-///
-/// ⚠️ 一开始我以为最后两场是「季军赛 + 总决赛」，实测**没有季军赛**：第 3 名是
-/// 败者组决赛的负者，而败者组决赛的**胜者还要打总决赛**，所以它同时出现在最后
-/// 两场里。按「最后两场取 4 队」会得到重复队 → 必须改成按**淘汰顺序**排。
-///
-/// 双败淘汰的不变量（用于自校验，任一不满足就返回 None，宁可不给分）：
-///   - 冠军 0 负；
-///   - 除冠军外每队恰好 2 负；
-///   - 恰好 8 队互异。
-///
-/// 名次 = 淘汰顺序：把每队「第 2 场失利」所在的比赛按时间排，越晚出局名次越高。
-/// 前 4 名是单占位，5/6 与 7/8 同档（2026-11-24 用 14 场实测对阵验证通过）：
-///   1 AG / 2 paiN / 3 TTG / 4 Team Liquid / 5-6 北京WB·重庆狼队 / 7-8 Gen.G·Cloud9
+/// 双败淘汰（14 场）：冠军 0 负、其余 7 队恰好 2 负，按第 2 场失利时间倒序排；
+/// 单败淘汰（7 场，`cup_rule = tournament`）：冠军 0 负、其余 7 队恰好 1 负，按失利时间倒序排。
 pub(crate) fn masters_ranking(ctx: &StableServerCtx<'_>, cid: usize) -> Option<Vec<usize>> {
     let j = ctx.record_get_json(RecordKindV1::TournamentCompetition, cid, "tournament_matches")?;
     let mut mids = parse_ids(&j);
-    if mids.len() < 14 {
+    if mids.len() < 7 {
         return None;
     }
     // 按「日期 + id」排出时间顺序（不依赖引擎数组顺序）。
     mids.sort_by_key(|&m| (match_date(ctx, m), m));
 
-    // 逐场累计负场，并记下每队第 2 负发生在第几场（= 淘汰时刻）。
+    let is_double = mids.len() >= 14;
+    let elim_losses: u32 = if is_double { 2 } else { 1 };
     let mut loss_cnt: HashMap<usize, u32> = HashMap::new();
-    let mut elim_at: HashMap<usize, usize> = HashMap::new(); // team -> 场序
+    let mut elim_at: HashMap<usize, usize> = HashMap::new(); // team -> 淘汰场序
     let mut participants: HashSet<usize> = HashSet::new();
     let mut final_winner = None;
     for (ord, &m) in mids.iter().enumerate() {
@@ -102,8 +174,6 @@ pub(crate) fn masters_ranking(ctx: &StableServerCtx<'_>, cid: usize) -> Option<V
             return None; // 有未打完的淘汰赛 → 名次还不完整
         };
         let l = po_loser_of(ctx, m)?;
-        // ⚠️ 不能用 `w == 0` 判无效：T1 的 team id 就是 0（实测 dump `#1 T1 (0)`）。
-        // 同一队两边相同才是解析错误。
         if w == l {
             return None;
         }
@@ -111,17 +181,13 @@ pub(crate) fn masters_ranking(ctx: &StableServerCtx<'_>, cid: usize) -> Option<V
         participants.insert(l);
         let c = loss_cnt.entry(l).or_insert(0);
         *c += 1;
-        if *c == 2 {
+        if *c == elim_losses {
             elim_at.insert(l, ord);
         }
         final_winner = Some(w);
     }
     let champ = final_winner?;
 
-    // 自校验：恰好 8 支参赛队、冠军 0 负、其余恰好 2 负。
-    // ⚠️ 参赛队数用 `participants`，不能用 `loss_cnt.len()`：冠军 0 负、
-    // 从不作为负者出现，所以 loss_cnt 里只有 7 支队 —— 拿它比 8 会让本函数
-    // 恒返回 None（2026-11-24 实测踩过，挑战者杯分一直是 0 分）。
     if participants.len() != 8 {
         return None;
     }
@@ -133,7 +199,7 @@ pub(crate) fn masters_ranking(ctx: &StableServerCtx<'_>, cid: usize) -> Option<V
         if t == champ {
             continue;
         }
-        if loss_cnt.get(&t).copied().unwrap_or(0) != 2 {
+        if loss_cnt.get(&t).copied().unwrap_or(0) != elim_losses {
             return None;
         }
         others.push((*elim_at.get(&t)?, t));
@@ -148,7 +214,39 @@ pub(crate) fn masters_ranking(ctx: &StableServerCtx<'_>, cid: usize) -> Option<V
     Some(out)
 }
 
-/// 找某个联赛名 + 赛季类型的容器（多个取 id 最大、且至少有 45 场常规赛）。
+/// 联赛容器所属年份（取容器内最早一场非 2099 常规赛日期的前 4 位 `YYYY`）。
+pub(crate) fn comp_year(ctx: &StableServerCtx<'_>, cid: usize) -> Option<String> {
+    let mids = comp_mids(ctx, cid)?;
+    mids.iter()
+        .filter_map(|&m| {
+            let d = match_date(ctx, m);
+            (d.len() >= 4 && !d.starts_with("2099")).then(|| d[..4].to_string())
+        })
+        .min()
+}
+
+/// 当前正在进行的赛季年份（优先取当前/最新 CN S 容器的比赛年份，退回全库最大年份）。
+/// 用于隔离跨年容器：防止新一年春季刚打完时误把去年的夏季赛/去年大师赛算进今年年总榜。
+pub(crate) fn current_season_year(ctx: &StableServerCtx<'_>) -> Option<String> {
+    if let Some(c) = sab_comps(ctx).or_else(|| sab_comps_all(ctx)) {
+        if let Some(y) = comp_year(ctx, c.s) {
+            return Some(y);
+        }
+    }
+    league_comp_ids(ctx)
+        .into_iter()
+        .filter(|&cid| comp_mids(ctx, cid).map_or(false, |m| m.len() >= 45))
+        .filter_map(|cid| comp_year(ctx, cid))
+        .max()
+}
+
+/// 资格赛 tag 对应的年份（从 `qual_day_{tag}` 取前 4 位 `YYYY`）。
+pub(crate) fn qual_tag_year(ctx: &StableServerCtx<'_>, tag: usize) -> Option<String> {
+    let d = ctx.save_get_string(&format!("{QUAL_SLOT_PREFIX}day_{}", tag))?;
+    (d.len() >= 4 && !d.starts_with("2099")).then(|| d[..4].to_string())
+}
+
+/// 找某个联赛名 + 赛季类型的容器（限定当前年份，多个取 id 最大、且至少有 45 场常规赛）。
 ///
 /// ⚠️ **不按 finalized 过滤**：CN 的春季 S 容器实测 `finalized=false`（mod 只强制
 /// finalize A/B，S 交给引擎），按 finalized 过滤会把整个 CN 静默丢掉。是否「名次
@@ -159,9 +257,10 @@ pub(crate) fn find_comp(
     ty: &str,
     trace: &mut String,
 ) -> Option<usize> {
+    let want_year = current_season_year(ctx);
     let mut best: Option<usize> = None;
     let mut candidates = String::new();
-    for cid in ctx.record_ids(RecordKindV1::LeagueCompetition) {
+    for cid in league_comp_ids(ctx) {
         let Some(nm) = comp_league_name(ctx, cid) else {
             continue;
         };
@@ -173,15 +272,23 @@ pub(crate) fn find_comp(
             .unwrap_or_else(|| "?".into());
         let n = comp_mids(ctx, cid).map(|m| m.len()).unwrap_or(0);
         let fin = is_finalized(ctx, cid);
-        candidates.push_str(&format!("    cid{cid} type={cty} 场{n} fin={fin}\n"));
+        let cy = comp_year(ctx, cid);
+        candidates.push_str(&format!(
+            "    cid{cid} type={cty} year={} 场{n} fin={fin}\n",
+            cy.as_deref().unwrap_or("?")
+        ));
         if cty != ty || n < 45 {
             continue;
+        }
+        // 跨年隔离：当今年份与容器年份都可读且不一致时，绝不抓去年的夏季/春季容器冒充今年。
+        if let (Some(ref wy), Some(ref y)) = (&want_year, &cy) {
+            if y != wy {
+                continue;
+            }
         }
         best = Some(best.map_or(cid, |b: usize| b.max(cid)));
     }
     if best.is_none() {
-        // 失败时把同名候选全列出来：光读代码分不清「容器压根没被反查到」
-        // 还是「反查到了但 type/场数不符」，只有这段能分清。
         trace.push_str(&format!(
             "  {name}/{ty} 同名候选{}:\n{}",
             if candidates.is_empty() { "为空（comp_league_name 未反查到）" } else { "" },
@@ -275,7 +382,7 @@ pub(crate) fn region_ranking(
         trace.push_str(&format!("{league}/{ty}: cid{cid} 无 playoffs\n"));
         return None;
     };
-    let Some(mut r) = engine6_ranking(ctx, &slots) else {
+    let Some(mut r) = engine6_ranking(ctx, cid, &slots) else {
         trace.push_str(&format!(
             "{league}/{ty}: cid{cid} 槽{} engine6=None\n",
             slots.len()
@@ -362,19 +469,39 @@ pub(crate) const FINAL_TEAMS: usize = 16; // 年总最终队数
 /// 跨组单循环的配对：大师组 × 精英组，返回 (大师队, 精英队)。
 ///
 /// **顺序是「轮」优先**：每 `elite.len()` 场构成一轮完美匹配（每个大师队、每个
-/// 精英队各出场恰好一次），第 r 轮把大师 i 配给精英 `(i + r) % n`。
+/// 生成「大师组 × 精英组」跨组单循环配对。
 ///
-/// 为什么必须是这个顺序：用户 2026-11-25 定的规则是**一天一个队只能打一场**。
-/// 旧版按「大师组内序优先」（先排满 m1 的 6 场、再 m2…）配 3 场/天，结果
-/// 11-01 一天里 Gen.G 连打 3 个 BO5、其余 5 个大师队一场没打 —— 面板上看着像
-/// 「只有 Gen.G 有分」，用户直接报「大师打精英不可能出现这种积分」。
+/// 6×6 标准规模下拆成 4 块 3×3 分块单循环：
+///   块 1: 前 3 大师 × 前 3 精英（3 轮 × 3 场）
+///   块 2: 后 3 大师 × 后 3 精英（3 轮 × 3 场）
+///   块 3: 前 3 大师 × 后 3 精英（3 轮 × 3 场）
+///   块 4: 后 3 大师 × 前 3 精英（3 轮 × 3 场）
 ///
-/// 按轮优先 + 3 场/天（3 是 6 的一半）⇒ 每天正好是**半轮**，6 支队各打一场，
-/// 天然满足「一队一天一场」，且总天数仍是 36/3 = 12 天（`TAIL_QUAL_DAYS` 不变）。
+/// 为什么采用 3×3 分块顺序：数学上 6×6 跨组单循环在 12 天（3 场/天）内不存在
+/// 全员 0 背靠背解（旧轮转法会让精英组 5 支队各背靠背一次）；按 4 块 3×3 配合
+/// `qual_arena_schedule`（硬约束同队至少隔 1 天），恰好落在 13 天（第 7 天中段休赛日），
+/// 大师组与精英组全部 12 支队均为 0 背靠背、每天最多 3 场。
 pub(crate) fn qual_pairs(masters: &[usize], elite: &[usize]) -> Vec<(usize, usize)> {
     let n = elite.len();
     let mut out = Vec::with_capacity(masters.len() * n);
-    if n == 0 {
+    if n == 0 || masters.is_empty() {
+        return out;
+    }
+    if masters.len() == 6 && n == 6 {
+        let m_halves = [&masters[0..3], &masters[3..6]];
+        let e_halves = [&elite[0..3], &elite[3..6]];
+        for (mh, eh) in [
+            (m_halves[0], e_halves[0]),
+            (m_halves[1], e_halves[1]),
+            (m_halves[0], e_halves[1]),
+            (m_halves[1], e_halves[0]),
+        ] {
+            for r in 0..3 {
+                for i in 0..3 {
+                    out.push((mh[i], eh[(i + r) % 3]));
+                }
+            }
+        }
         return out;
     }
     for r in 0..n {
@@ -740,8 +867,8 @@ pub(crate) const BREAKER_CHOICES: usize = 2;
 pub(crate) const SEASON_TAIL_YEAR_END: &str = "-12-31";
 /// 夏季总决赛之后、擂台赛之前的空档天数（用户：留一下空档）。
 pub(crate) const TAIL_GAP_AFTER_SUMMER: i64 = 6;
-/// 擂台赛天数（36 场 / 每天 3 场）。
-pub(crate) const TAIL_QUAL_DAYS: i64 = 12;
+/// 擂台赛天数（36 场 / 每天最多 3 场，含第 7 天中段休赛日 ⇒ 全员 12 队 0 背靠背）。
+pub(crate) const TAIL_QUAL_DAYS: i64 = 13;
 /// BO1 最坏场次对应的天数（30 场 / 每天 3 场）。
 pub(crate) const TAIL_BO1_DAYS: i64 = 10;
 /// BO1 之后、突围赛之前的空档（用户：要保留 2 天，给玩家看新闻/挑对手）。
@@ -750,8 +877,8 @@ pub(crate) const TAIL_GAP_AFTER_BO1: i64 = 2;
 pub(crate) const TAIL_BREAKER_DAYS: i64 = 1;
 /// 突围赛之后、抽签之前的空档。
 pub(crate) const TAIL_GAP_AFTER_BREAKER: i64 = 1;
-/// 抽签之后、小组赛之前的**长假**（用户：和年总小组赛离远点）。
-pub(crate) const TAIL_GAP_AFTER_DRAW: i64 = 11;
+/// 抽签之后、小组赛之前的**长假**（原 11 天，匀 1 天给擂台赛消除精英组背靠背，最差年份仍正好 12-31 收官）。
+pub(crate) const TAIL_GAP_AFTER_DRAW: i64 = 10;
 /// 小组赛天数（24 场/容器，实测每天最多 3 场）。
 pub(crate) const TAIL_GROUP_DAYS: i64 = 8;
 /// 小组赛每天最多几场（`24 / 3 = 8` 天；改期时按这个密度铺，与引擎原排一致）。
@@ -823,18 +950,23 @@ pub(crate) fn qual_state(ctx: &StableServerCtx<'_>, tag: usize) -> Option<QualSt
 /// 贪心：按传入顺序，把每对塞进**最早一个「两队那天都还没打、且没满 per_day」**的天。
 /// 返回每对的 `(day, slot)`，slot 用于错开时刻。
 pub(crate) fn qual_schedule(pairs: &[(usize, usize)], per_day: usize) -> Vec<(usize, usize)> {
-    qual_schedule_with_fixed(pairs, per_day, &vec![None; pairs.len()])
+    qual_schedule_with_fixed_gap(pairs, per_day, &vec![None; pairs.len()], false)
 }
 
-/// `qual_schedule` 的带固定占位版：`fixed[i] = Some((day, slot))` 的配对**不重排**，
+/// 擂台赛（BO5）专用排期：除「同一天同一队最多一场」外，额外禁止**连续两天背靠背**
+/// （任意队伍相邻两场比赛至少间隔 1 个休赛日，即 `day_diff >= 2`）。
+/// 配合 3×3 分块 `qual_pairs`，大师组 + 精英组全部 12 支队均为 0 背靠背，共 13 天。
+pub(crate) fn qual_arena_schedule(pairs: &[(usize, usize)], per_day: usize) -> Vec<(usize, usize)> {
+    qual_schedule_with_fixed_gap(pairs, per_day, &vec![None; pairs.len()], true)
+}
+
+/// 带固定占位与可选「禁背靠背」约束的排期器：`fixed[i] = Some((day, slot))` 的配对**不重排**，
 /// 但它占的那天/那支队照样计入冲突判断。
-///
-/// 用途：老存档迁移。已打完的比赛日期是历史战绩，不能改，只能把未打的让开。
-/// 不这么写的话，未打的会被排到「已打那场」的同一天 ⇒ 又变成一队一天打两场。
-pub(crate) fn qual_schedule_with_fixed(
+pub(crate) fn qual_schedule_with_fixed_gap(
     pairs: &[(usize, usize)],
     per_day: usize,
     fixed: &[Option<(usize, usize)>],
+    no_b2b: bool,
 ) -> Vec<(usize, usize)> {
     let mut per_day_pairs: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut out: Vec<(usize, usize)> = vec![(0, 0); pairs.len()];
@@ -843,6 +975,11 @@ pub(crate) fn qual_schedule_with_fixed(
         while per_day_pairs.len() <= d {
             per_day_pairs.push(Vec::new());
         }
+    };
+    let day_has_team = |per_day_pairs: &[Vec<(usize, usize)>], d: usize, a: usize, b: usize| -> bool {
+        per_day_pairs
+            .get(d)
+            .map_or(false, |day| day.iter().any(|&(x, y)| x == a || x == b || y == a || y == b))
     };
     // 先摆固定的。
     for (i, f) in fixed.iter().enumerate() {
@@ -861,10 +998,12 @@ pub(crate) fn qual_schedule_with_fixed(
         let mut d = 0usize;
         loop {
             ensure(&mut per_day_pairs, d);
-            let day = &per_day_pairs[d];
-            let busy = day.iter().any(|&(x, y)| x == a || x == b || y == a || y == b);
-            if !busy && day.len() < per_day {
-                let slot = day.len();
+            let busy_same = day_has_team(&per_day_pairs, d, a, b);
+            let busy_adj = no_b2b
+                && ((d > 0 && day_has_team(&per_day_pairs, d - 1, a, b))
+                    || day_has_team(&per_day_pairs, d + 1, a, b));
+            if !busy_same && !busy_adj && per_day_pairs[d].len() < per_day {
+                let slot = per_day_pairs[d].len();
                 per_day_pairs[d].push((a, b));
                 out[i] = (d, slot);
                 break;
@@ -904,9 +1043,9 @@ pub(crate) fn setup_qualification(
     if mids.len() != pairs.len() {
         return false; // 孤儿不够：放弃本届，不写标志，下次再试
     }
-    // 排期按「一天一队一场」重排（用户 2026-11-25 定）。3 场/天 + 轮优先的
-    // `qual_pairs` ⇒ 每天恰好半轮，两队不重复出场，天数仍是 12。
-    let slots = qual_schedule(&pairs, QUAL_MATCHES_PER_DAY as usize);
+    // 排期按「一天一队一场 + 全员 0 背靠背」重排（大师组与精英组均至少隔 1 天，
+    // 3×3 分块 `qual_pairs` 恰好占 13 天含第 7 天中段休赛日）。
+    let slots = qual_arena_schedule(&pairs, QUAL_MATCHES_PER_DAY as usize);
     for (i, &(m, e)) in pairs.iter().enumerate() {
         let mid = mids[i];
         let (day, slot) = slots[i];
@@ -934,6 +1073,7 @@ pub(crate) fn setup_qualification(
     ctx.save_set_string(&format!("{QUAL_SLOT_PREFIX}elite_{}", tag), &join(&split.elite));
     ctx.save_set_string(&format!("{QUAL_SLOT_PREFIX}day_{}", tag), start_day);
     ctx.save_set_string(&format!("{QUAL_SLOT_PREFIX}setup_{}", tag), "1");
+    lock_tick().existing_qual_tags = None;
     true
 }
 
@@ -947,6 +1087,9 @@ pub(crate) fn setup_qualification(
 /// 所以布置前必须先看「这一届是不是已经有别的 tag 排过了」：有就沿用那个 tag，
 /// 不再排第二套。
 pub(crate) fn existing_qual_tags(ctx: &StableServerCtx<'_>) -> Vec<usize> {
+    if let Some(v) = lock_tick().existing_qual_tags.clone() {
+        return v;
+    }
     let prefix = format!("{QUAL_SLOT_PREFIX}setup_");
     let mut v: Vec<usize> = ctx
         .save_keys()
@@ -955,6 +1098,7 @@ pub(crate) fn existing_qual_tags(ctx: &StableServerCtx<'_>) -> Vec<usize> {
         .filter_map(|s| s.parse::<usize>().ok())
         .collect();
     v.sort();
+    lock_tick().existing_qual_tags = Some(v.clone());
     v
 }
 
@@ -963,7 +1107,7 @@ pub(crate) fn existing_qual_tags(ctx: &StableServerCtx<'_>) -> Vec<usize> {
 /// 为什么需要：v1 是「第 i 场 → i/3 天」，按配对列表顺序摊 —— 而 v1 的配对是
 /// 大师组内序优先，于是 11-01 一天里 Gen.G 连打 3 个 BO5。存档里那些 Match
 /// 的日期已经写好了，光改代码不会重排（`qual_setup_{tag}` 还在，不会重新布置）。
-pub(crate) const QUAL_SCHED_VER: &str = "2";
+pub(crate) const QUAL_SCHED_VER: &str = "3";
 
 /// 老存档迁移：把本届资格赛按**新规则**重排一遍（配对顺序 + 日期都重排）。
 ///
@@ -989,12 +1133,12 @@ pub(crate) fn migrate_qual_schedule(ctx: &mut StableServerCtx<'_>, tag: usize) -
             "schver {QUAL_SCHED_VER}: 跳过（已有 {played} 场打完，改日期会篡改战绩）"
         );
     }
-    // 一场没打 ⇒ 可以整体重排：重新按轮生成配对，再按「一天一队一场」落日期。
+    // 一场没打 ⇒ 可以整体重排：按 3×3 分块生成配对，再按「一天一场 + 全员 0 背靠背」落日期。
     let pairs = qual_pairs(&st.masters, &st.elite);
     if pairs.len() != st.mids.len() {
         return format!("schver {QUAL_SCHED_VER}: 配对 {} 与场次 {} 不符，跳过", pairs.len(), st.mids.len());
     }
-    let slots = qual_schedule(&pairs, QUAL_MATCHES_PER_DAY as usize);
+    let slots = qual_arena_schedule(&pairs, QUAL_MATCHES_PER_DAY as usize);
     let mut moved = 0usize;
     for (i, &mid) in st.mids.iter().enumerate() {
         let (a, b) = pairs[i];
@@ -1022,16 +1166,21 @@ pub(crate) fn migrate_qual_schedule(ctx: &mut StableServerCtx<'_>, tag: usize) -
     format!("schver {QUAL_SCHED_VER}: 重排 {moved}/{} 对，天数 {}", pairs.len(), slots.iter().map(|&(d, _)| d).max().unwrap_or(0) + 1)
 }
 
-/// 把「重复布置」那套多余比赛还回 2099 孤儿区，并删掉它的存档键。
+/// 把「同一年内重复布置」的多余资格赛还回 2099 孤儿区，并删掉它的存档键。
 ///
-/// 保留规则：`keep` 是本次要用的 tag；其余 tag 的 `mids` 里，凡是**没打过**的
-/// 一律送回孤儿区（已打过的不能动 —— 那是真实战绩，改了会篡改历史）。
-/// `keep` 自己不在此列。
+/// 跨年保护：只清理与 `keep` 同年的多余 tag，绝不误删历史年份已完赛的资格赛归档。
 pub(crate) fn drop_duplicate_qual(ctx: &mut StableServerCtx<'_>, keep: usize) -> String {
+    let keep_year = qual_tag_year(ctx, keep).or_else(|| current_season_year(ctx));
     let mut log = String::new();
+    let mut removed_any = false;
     for tag in existing_qual_tags(ctx) {
         if tag == keep {
             continue;
+        }
+        if let (Some(ref ky), Some(ty)) = (&keep_year, qual_tag_year(ctx, tag)) {
+            if &ty != ky {
+                continue; // 历史年份归档，绝不误删
+            }
         }
         let Some(ids) = save_id_list(ctx, &format!("{QUAL_SLOT_PREFIX}mids_{}", tag)) else {
             continue;
@@ -1049,7 +1198,11 @@ pub(crate) fn drop_duplicate_qual(ctx: &mut StableServerCtx<'_>, keep: usize) ->
         for k in ["setup", "mids", "pairs", "masters", "elite", "day", "final", "teams"] {
             ctx.save_remove_key(&format!("{QUAL_SLOT_PREFIX}{k}_{}", tag));
         }
+        removed_any = true;
         log.push_str(&format!("drop tag={tag} freed={freed} played={played}; "));
+    }
+    if removed_any {
+        lock_tick().existing_qual_tags = None;
     }
     log
 }
@@ -1214,14 +1367,65 @@ pub(crate) fn find_champions_tournament(ctx: &StableServerCtx<'_>) -> Option<usi
     found
 }
 
-/// 年总容器的 id 列表（可能为空 = 还没抽签建容器）。
+/// 年总容器的 id 列表（可能为空 = 还没抽签建容器）；单 tick 内缓存复用。
 pub(crate) fn champions_comps(ctx: &StableServerCtx<'_>) -> Vec<usize> {
-    let Some(tid) = find_champions_tournament(ctx) else {
-        return Vec::new();
+    if let Some(v) = lock_tick().champions_comps.clone() {
+        return v;
+    }
+    let v = match find_champions_tournament(ctx) {
+        Some(tid) => ctx
+            .record_get_json(RecordKindV1::Tournament, tid, "competitions")
+            .map(|j| parse_ids(&j))
+            .unwrap_or_default(),
+        None => Vec::new(),
     };
-    ctx.record_get_json(RecordKindV1::Tournament, tid, "competitions")
-        .map(|j| parse_ids(&j))
-        .unwrap_or_default()
+    lock_tick().champions_comps = Some(v.clone());
+    v
+}
+
+/// 返回「本赛季/目标年份」的年总（Champions）容器集合，严格剔除历史年份已完赛的旧届容器。
+///
+/// ⚠️ 跨年致命坑：第二年起 `Tournament("Champions").competitions = [3, 7]`（3 是去年已完赛旧届，
+/// 7 是今年新届）。若把整张列表直接喂给 `pick_champions_keeper`（取 `min()`），会把去年的 `3`
+/// 选成 keeper，进而把今年唯一的年总 `7` 判成「多余容器」全扔进 2099 孤儿区！
+/// 先按目标年份/未完赛筛选出当届容器，再在当届内部用 `pick_champions_keeper` 防引擎重复抽签。
+pub(crate) fn current_season_champions_comps(
+    ctx: &StableServerCtx<'_>,
+    target_year: Option<&str>,
+) -> Vec<usize> {
+    let all = champions_comps(ctx);
+    if all.is_empty() {
+        return all;
+    }
+    let mut out = Vec::new();
+    for &cid in &all {
+        let fin = ctx
+            .record_get_json(RecordKindV1::TournamentCompetition, cid, "finalized")
+            .as_deref()
+            == Some("true");
+        let day = comp_first_day(ctx, cid);
+        if let Some(wy) = target_year {
+            match day {
+                Some(ref d) => {
+                    if d.starts_with(wy) {
+                        out.push(cid);
+                    }
+                }
+                None => {
+                    if !fin {
+                        out.push(cid);
+                    }
+                }
+            }
+        } else if !fin {
+            out.push(cid);
+        }
+    }
+    if out.is_empty() && target_year.is_none() {
+        all
+    } else {
+        out
+    }
 }
 
 /// 本季资格赛的主流程。
@@ -1334,16 +1538,9 @@ pub(crate) fn maybe_qualification(ctx: &mut StableServerCtx<'_>) {
         );
         return;
     }
-    // ⚠️ tag 不能直接用 `s_mids[0]`：那是 S 容器**当前**首个 Match id，容器滚动/
-    // 重分组重建、Match id 被复用时它就变 —— 同一个擂台赛因此被排两遍（实测
-    // `qual_setup_98` 与 `qual_setup_1355` 并存，配对完全相同，引擎两批都打）。
-    //
-    // 所以：本届已经有 tag 排过就**沿用**它，绝不排第二套。
-    // 判据用「有 setup 键」而不是「有未打完的比赛」：布置完但一场没打时也算排过。
-    let tag = existing_qual_tags(ctx)
-        .first()
-        .copied()
-        .unwrap_or(s_mids[0]);
+    // ⚠️ 同一年内已排过就沿用当年的 tag（防 Match id 变化导致同年排两套）；
+    // 跨到新一年后绝不能沿用去年的旧 tag，必须按 `current_qual_tag` 取当年新 tag。
+    let tag = current_qual_tag(ctx).unwrap_or(s_mids[0]);
 
     // ① **所有主联赛夏季总决赛打完**才排资格赛（用户 2026-11-25 定）。
     //
@@ -1831,6 +2028,14 @@ pub(crate) fn maybe_fix_autumn_cups(ctx: &mut StableServerCtx<'_>) {
     // 不用 `existing_qual_tags().first()` —— 那个取到的是**历史最老**的赛季键，
     // 累积多季后会指到旧赛季，导致本赛季永远被跳过。
     let tag = s_mids[0];
+    let tc_ids = tour_comp_ids(ctx);
+    let checked_hit = lock_played()
+        .autumn_checked
+        .as_ref()
+        .map_or(false, |(t, ids)| *t == tag && *ids == tc_ids);
+    if checked_hit {
+        return;
+    }
     let key = format!("{AUTUMN_FIX_PREFIX}{}", tag);
     // 布局版本变了 ⇒ 即使本季已写过 done 也要再排一次（只动未打的场次）。
     if !autumn_should_run(
@@ -1838,11 +2043,21 @@ pub(crate) fn maybe_fix_autumn_cups(ctx: &mut StableServerCtx<'_>) {
         ctx.save_get_string(AUTUMN_FIX_VER_KEY).as_deref(),
         AUTUMN_FIX_LAYOUT_VER,
     ) {
+        lock_played().autumn_checked = Some((tag, tc_ids));
         return;
     }
 
     // 目标日：由夏季总决赛正推（`SeasonTail`）。读不到就下次再来。
     let Some(summer_final) = summer_final_day(ctx) else {
+        // 仅在当前确实还是春季时缓存短路（夏季开季前无需每 tick 重扫）；
+        // 若已进入夏季但季后赛日期尚未落地，绝不短路，等日期就绪立刻推进。
+        let is_spring = ctx
+            .record_get_string(RecordKindV1::LeagueCompetition, c.s, "league_type")
+            .as_deref()
+            == Some("Spring");
+        if is_spring {
+            lock_played().autumn_checked = Some((tag, tc_ids));
+        }
         return;
     };
     let Some(tail) = SeasonTail::from_summer_final(&summer_final) else {
@@ -1852,8 +2067,8 @@ pub(crate) fn maybe_fix_autumn_cups(ctx: &mut StableServerCtx<'_>) {
     // 找齐三个秋季杯赛容器：Champions=[3] 类、Challengers E/W 的**本次** cid。
     // 只用 `Tournament.competitions` 里「日期落在夏季总决赛之后」的那些 cid。
     let Some(autumn) = autumn_cup_comps(ctx, &summer_final) else {
-        // 容器还没建（引擎还没抽签）：**不能写 skip**，否则本季就永远不修了。
-        // 赛季早期这个函数会被反复调用，等到抽签建出容器后再自然生效。
+        // 容器还没建（引擎还没抽签）：**不能写 skip**，但当前 `tc_ids` 没新增容器前无需每 tick 重扫。
+        lock_played().autumn_checked = Some((tag, tc_ids));
         return;
     };
 
@@ -1899,13 +2114,14 @@ pub(crate) fn maybe_fix_autumn_cups(ctx: &mut StableServerCtx<'_>) {
 
     // ---- ① 三个容器的 Match.date ----
     //
-    // ⚠️ 只排**年总保留容器**（`pick_champions_keeper`）+ 两个挑战者杯。
-    // 若同一届年总有多余容器（引擎重建出来的），它的场次已被 `maybe_write_final16`
-    // 送回 2099 孤儿区；这里绝不能再把它们铺回 12-09，否则两套小组赛又同时存在。
-    let champ_comps = champions_comps(ctx);
-    let champ_keeper = pick_champions_keeper(&champ_comps);
+    // ⚠️ 只排**当年年总保留容器**（`current_season_champions_comps` + `pick_champions_keeper`）
+    // + 两个挑战者杯。绝不能混入去年的旧年总容器（否则 `min()` 会选中去年、跳过今年）。
+    let sf_year = summer_final.get(..4);
+    let all_champ: HashSet<usize> = champions_comps(ctx).into_iter().collect();
+    let season_champs = current_season_champions_comps(ctx, sf_year);
+    let champ_keeper = pick_champions_keeper(&season_champs);
     for &cid in &autumn {
-        if champ_comps.contains(&cid) && Some(cid) != champ_keeper {
+        if all_champ.contains(&cid) && Some(cid) != champ_keeper {
             continue;
         }
         remap_cup_matches(ctx, cid, &tail);
@@ -1920,15 +2136,13 @@ pub(crate) fn maybe_fix_autumn_cups(ctx: &mut StableServerCtx<'_>) {
         "kpl_diag_autumn",
         &format!("tag={tag} 改期完成 v{} 小组={}~{} 淘汰={}~{}", AUTUMN_FIX_LAYOUT_VER, tail.group_start, tail.group_end, tail.ko_start, tail.ko_end),
     );
-    ctx.news_push(
-        all_real_kpl_team_ids(ctx).first().copied().unwrap_or(0),
-        "赛季末杯赛改期",
-        &format!(
-            "年总与挑战者杯已整体后移：小组赛 {}~{}，淘汰赛 {}~{}（每日 3 场小组、1 场淘汰）。",
-            tail.group_start, tail.group_end, tail.ko_start, tail.ko_end
-        ),
-        "KPL",
+    let autumn_msg = format!(
+        "年总与挑战者杯已整体后移：小组赛 {}~{}，淘汰赛 {}~{}（每日 3 场小组、1 场淘汰）。",
+        tail.group_start, tail.group_end, tail.ko_start, tail.ko_end
     );
+    for &tid in &all_real_kpl_team_ids(ctx) {
+        ctx.news_push(tid, "赛季末杯赛改期", &autumn_msg, "KPL");
+    }
 }
 
 /// 找到「与年总同届」的三个秋季杯赛容器 id（Champions / Challengers E / W）。
@@ -1940,6 +2154,8 @@ pub(crate) fn autumn_cup_comps(
     ctx: &StableServerCtx<'_>,
     summer_final: &str,
 ) -> Option<Vec<usize>> {
+    let sf = summer_final.get(..10).unwrap_or("");
+    let sf_year = sf.get(..4).unwrap_or("");
     let mut out: Vec<usize> = Vec::new();
     let mut has_champ = false;
     let mut east = false;
@@ -1952,7 +2168,7 @@ pub(crate) fn autumn_cup_comps(
             continue;
         };
         for cid in parse_ids(&cj) {
-            // 这个容器名下的比赛最早日期
+            // 这个容器名下的非 2099 比赛最早日期
             let mut earliest: Option<String> = None;
             for field in ["group_matches", "tournament_matches"] {
                 let Some(mj) =
@@ -1962,7 +2178,7 @@ pub(crate) fn autumn_cup_comps(
                 };
                 for mid in parse_ids(&mj) {
                     let d = match_date(ctx, mid);
-                    if d.len() >= 10 {
+                    if d.len() >= 10 && !d.starts_with("2099") {
                         let day = d[..10].to_string();
                         if earliest.as_ref().map_or(true, |e| day < *e) {
                             earliest = Some(day);
@@ -1971,8 +2187,11 @@ pub(crate) fn autumn_cup_comps(
                 }
             }
             let Some(earliest) = earliest else { continue };
-            if earliest.as_str() <= summer_final.get(..10).unwrap_or("") {
-                continue; // 春季那届
+            if earliest.as_str() <= sf {
+                continue; // 春季或更早的历史届
+            }
+            if !sf_year.is_empty() && !earliest.starts_with(sf_year) {
+                continue; // 未来年份的容器绝不混入今年秋季改期
             }
             match name.as_str() {
                 "Champions" => {
@@ -2039,8 +2258,14 @@ pub(crate) fn ko_start_after(group_last: &Option<String>, ko_start: &str) -> Str
 /// —— 实测 `MAD Lions KOI` / `Team Vitality` 在 12-15 同时有小组赛和淘汰赛，
 /// 违反用户硬要求「每队每天最多一场」。改成按小组赛实际末日顺推就彻底不会重叠。
 pub(crate) fn remap_cup_matches(ctx: &mut StableServerCtx<'_>, cid: usize, tail: &SeasonTail) {
-    // 先铺小组赛，拿到它实际占用的最后一天。
+    // 0.8.0 瑞士轮模式（groups 不是 4 组×4 队）抽签时仅生成第 1 轮 8 场，第 2–5 轮由引擎动态生成；
+    // 若把淘汰赛拉早到第 1 轮末日次日，会和第 2–5 轮撞车，因此瑞士轮下淘汰赛不早于 `tail.ko_start`。
+    let is_swiss = ctx
+        .record_get_json(RecordKindV1::TournamentCompetition, cid, "groups")
+        .and_then(|g| parse_cup_groups(&g))
+        .is_none();
     let mut group_last: Option<String> = None;
+    let mut group_count = 0usize;
     for (field, start, per_day) in [
         ("group_matches", &tail.group_start, TAIL_GROUP_PER_DAY),
         ("tournament_matches", &tail.ko_start, TAIL_KO_PER_DAY),
@@ -2053,18 +2278,24 @@ pub(crate) fn remap_cup_matches(ctx: &mut StableServerCtx<'_>, cid: usize, tail:
         if mids.is_empty() {
             continue;
         }
-        // 原日期（带时刻）→ 按「原日期 + 原时刻」排序后第 i 个落到
-        // `spread_days` 给的第 i 天 —— 保持引擎原有"每天几场"的密度和顺序，
-        // 不重排配对（`mids` 的名单/对阵一概不动，只改 date 字段）。
         let mut items: Vec<(String, usize)> = mids
             .iter()
             .map(|&m| (match_date(ctx, m), m))
+            .filter(|(d, _)| !d.starts_with("2099"))
             .collect();
+        if items.is_empty() {
+            continue;
+        }
         items.sort_by(|a, b| a.0.cmp(&b.0));
-        // 淘汰赛接在小组赛实际末日之后；小组赛自身仍从 `group_start` 开始。
         let actual_start = if field == "tournament_matches" {
-            ko_start_after(&group_last, start)
+            let after_g = ko_start_after(&group_last, start);
+            if is_swiss && group_count < 16 && after_g.as_str() < start.as_str() {
+                start.clone()
+            } else {
+                after_g
+            }
         } else {
+            group_count = items.len();
             start.clone()
         };
         let days = spread_days(&actual_start, items.len(), per_day);
@@ -2072,7 +2303,6 @@ pub(crate) fn remap_cup_matches(ctx: &mut StableServerCtx<'_>, cid: usize, tail:
             group_last = days.last().cloned();
         }
         for (i, (orig, mid)) in items.iter().enumerate() {
-            // 保留原时刻（`T` 之后的部分），没有就用 19:00:00。
             let time = orig
                 .get(11..)
                 .filter(|t| t.len() >= 8)
@@ -2128,11 +2358,15 @@ pub(crate) fn retime_schedule(
     sf: &str,
     tail: &SeasonTail,
 ) -> (Vec<String>, bool) {
+    let sf_year = sf.get(..4).unwrap_or("");
+    let in_autumn_window = |day: &str| -> bool {
+        day > sf && (sf_year.is_empty() || day.starts_with(sf_year))
+    };
     let mut g_idx: Vec<usize> = Vec::new();
     let mut k_idx: Vec<usize> = Vec::new();
     for (i, it) in items.iter().enumerate() {
         let Some(day) = schedule_item_day(it) else { continue };
-        if day.as_str() <= sf {
+        if !in_autumn_window(&day) {
             continue;
         }
         match schedule_item_kind(it).as_deref() {
@@ -2155,7 +2389,20 @@ pub(crate) fn retime_schedule(
             changed = true;
         }
     }
-    let k_days = spread_days(&tail.ko_start, k_idx.len(), TAIL_KO_PER_DAY);
+    // 瑞士轮或加赛导致小组赛事件超出 `tail.ko_start` 时，淘汰赛与淘汰赛抽签必须顺推到小组赛末日之后，
+    // 防止引擎在瑞士轮未打完时触发 `DrawingTournament` 报错。
+    let actual_ko_start = match g_days.last() {
+        Some(gl) => {
+            let next = shift_day(gl, 1);
+            if next.as_str() > tail.ko_start.as_str() {
+                next
+            } else {
+                tail.ko_start.clone()
+            }
+        }
+        None => tail.ko_start.clone(),
+    };
+    let k_days = spread_days(&actual_ko_start, k_idx.len(), TAIL_KO_PER_DAY);
     for (n, &i) in k_idx.iter().enumerate() {
         let ni = schedule_item_with_day(&out[i], &k_days[n]);
         if ni != out[i] {
@@ -2163,10 +2410,9 @@ pub(crate) fn retime_schedule(
             changed = true;
         }
     }
-    // 两个带 ty 的 Champions 抽签事件：一年只有一届，只动"日期晚于夏季总决赛"
-    // 那条，避免误动上一届。
+    // 两个带 ty 的 Champions 抽签事件：限定同年且晚于夏季总决赛，绝不误动历史届或未来年份。
     for i in 0..out.len() {
-        if schedule_item_day(&out[i]).map_or(true, |d| d.as_str() <= sf) {
+        if schedule_item_day(&out[i]).map_or(true, |d| !in_autumn_window(&d)) {
             continue;
         }
         let kind = schedule_item_kind(&out[i]).unwrap_or_default();
@@ -2174,7 +2420,7 @@ pub(crate) fn retime_schedule(
         let target = if kind == "DrawingTournamentGroup" && is_champ {
             Some(tail.draw_day.clone())
         } else if kind == "DrawingTournament" && is_champ {
-            Some(shift_day(&tail.ko_start, -1))
+            Some(shift_day(&actual_ko_start, -1))
         } else {
             None
         };
@@ -2825,17 +3071,29 @@ pub(crate) fn accept_breaker_pick(
     Ok(slot)
 }
 
-/// 本届资格赛 tag（和 `maybe_qualification` 同一套口径）。
+/// 本届资格赛 tag（按当前年份隔离：同年沿用已布置 tag，跨年切换新 tag）。
 pub(crate) fn current_qual_tag(ctx: &StableServerCtx<'_>) -> Option<usize> {
-    existing_qual_tags(ctx)
-        .first()
-        .copied()
-        .or_else(|| {
-            sab_comps(ctx)
-                .or_else(|| sab_comps_all(ctx))
-                .and_then(|c| comp_mids(ctx, c.s))
-                .and_then(|v| v.first().copied())
-        })
+    let tags = existing_qual_tags(ctx);
+    if let Some(cur_year) = current_season_year(ctx) {
+        if let Some(t) = tags
+            .iter()
+            .copied()
+            .find(|&t| qual_tag_year(ctx, t).as_deref() == Some(cur_year.as_str()))
+        {
+            return Some(t);
+        }
+        // 当年尚未布置资格赛：用当前 S 容器首场 id 作为新一年 tag（绝不复用去年的旧 tag）。
+        return sab_comps(ctx)
+            .or_else(|| sab_comps_all(ctx))
+            .and_then(|c| comp_mids(ctx, c.s))
+            .and_then(|v| v.first().copied());
+    }
+    tags.last().copied().or_else(|| {
+        sab_comps(ctx)
+            .or_else(|| sab_comps_all(ctx))
+            .and_then(|c| comp_mids(ctx, c.s))
+            .and_then(|v| v.first().copied())
+    })
 }
 
 /// 突围赛两个有挑选权的大师（大师 5、大师 6）。

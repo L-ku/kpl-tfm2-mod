@@ -405,7 +405,7 @@ pub(crate) fn sab_comps(ctx: &StableServerCtx<'_>) -> Option<SabComps> {
 /// 命中后仍需复核一次——但只复核**选中的三个容器**（3 次 finalized + 3 次 45 场扫描，
 /// 全部走 `is_played` 的跨 tick `done` 缓存），而不是全部容器 × 每行 team_league。
 pub(crate) fn sab_comps_cached(ctx: &StableServerCtx<'_>) -> Option<SabComps> {
-    let ids: Vec<usize> = ctx.record_ids(RecordKindV1::LeagueCompetition);
+    let ids: Vec<usize> = league_comp_ids(ctx);
     // ⚠️ 必须先把缓存**取出来**再判断，不能让 `lock_played()` 的临时 guard
     // 挂在 `if let` 上活到块尾 —— 块内还要再锁一次，同线程重入必死锁。
     let snap = lock_played().sab_cache.clone();
@@ -761,23 +761,31 @@ pub(crate) fn write_segment(
 }
 
 /// 联赛名 → League id（TACC=1 / TACC2=7 / TACJ=5 ...），从 League 记录动态查，
-/// 不硬编码，免得 data_setting 改顺序后搬错。
+/// 不硬编码，免得 data_setting 改顺序后搬错。首次查询时一次性建完全部 12 联赛索引
+/// 并跨 tick 缓存，后续命中 0 FFI。
 pub(crate) fn league_id_by_name(ctx: &StableServerCtx<'_>, name: &str) -> Option<usize> {
-    if let Some(v) = lock_tick().league_by_name.get(name).copied() {
+    if let Some(v) = lock_played().league_by_name.get(name).copied() {
         return v;
     }
+    let mut entries: Vec<(String, usize)> = Vec::new();
     let mut found = None;
     for lid in ctx.record_ids(RecordKindV1::League) {
-        if ctx
-            .record_get_string(RecordKindV1::League, lid, "name")
-            .as_deref()
-            == Some(name)
-        {
-            found = Some(lid);
-            break;
+        if let Some(n) = ctx.record_get_string(RecordKindV1::League, lid, "name") {
+            if n == name {
+                found = Some(lid);
+            }
+            entries.push((n, lid));
         }
     }
-    lock_tick().league_by_name.insert(name.to_string(), found);
+    {
+        let mut p = lock_played();
+        for (n, lid) in entries {
+            p.league_by_name.insert(n, Some(lid));
+        }
+        if found.is_none() {
+            p.league_by_name.insert(name.to_string(), None);
+        }
+    }
     found
 }
 
@@ -926,15 +934,16 @@ pub(crate) fn rr_all_pairs(teams: &[usize]) -> Vec<(usize, usize)> {
 }
 
 /// 改 League.full_name 指向的 i18n key（只动显示名，不动 League.name —— 内部
-/// 识别/杯赛种子都靠 name/region_id）。
+/// 识别/杯赛种子都靠 name/region_id）。幂等：当前值已匹配时不写，避免无谓清缓存。
 pub(crate) fn set_league_display(ctx: &mut StableServerCtx<'_>, league_name: &str, text_key: &str) {
     if let Some(lid) = league_id_by_name(ctx, league_name) {
-        let _ = rec_set_string(ctx,
-            RecordKindV1::League,
-            lid,
-            "full_name",
-            &format!("#asset/base/text/ui?league.{}", text_key),
-        );
+        let want = format!("#asset/base/text/ui?league.{}", text_key);
+        let cur = ctx
+            .record_get_string(RecordKindV1::League, lid, "full_name")
+            .unwrap_or_default();
+        if cur != want {
+            let _ = rec_set_string(ctx, RecordKindV1::League, lid, "full_name", &want);
+        }
     }
 }
 
@@ -953,20 +962,38 @@ pub(crate) fn set_sab_display(ctx: &mut StableServerCtx<'_>) {
     set_league_display(ctx, "TACJ", "tacj");
 }
 
-/// 纯显示层同步：按当前轮次把三容器的 `League.full_name` 对齐成
-/// 「一组/二组/三组」（第一轮，<15 场）或「S组/A组/B组」（第二轮起）。
+/// 季后赛与赛季结算窗口：把 S 容器（TACC）展示名切为 `league.kpl`（`"KPL"`），
+/// 让原生冠军新闻、颁奖典礼、最佳阵容与历史荣誉显示「KPL 春/夏季赛」而非「KPL S组」。
+pub(crate) fn set_playoff_display(ctx: &mut StableServerCtx<'_>) {
+    set_league_display(ctx, "TACC", "kpl");
+    set_league_display(ctx, "TACC2", "tacc2");
+    set_league_display(ctx, "TACJ", "tacj");
+}
+
+/// 纯显示层同步：按当前阶段把三容器的 `League.full_name` 对齐成
+/// 「一组/二组/三组」（第一轮，<15 场）、「S组/A组/B组」（第二~三轮）或
+/// 「KPL / A组 / B组」（季后赛与赛季结算窗口）。
 /// 不改 League.name / 赛区 / 比赛 / 积分，只改 UI 文本引用。
-/// 在开服/读档、每档开赛时调用 —— 即使引擎只在读档时解析一次文本，
-/// 重进存档后显示的也一定是当前轮次该有的名字。
+/// 在开服/读档、每档开赛与进季后赛时调用 —— 即使引擎只在读档时解析一次文本，
+/// 重进存档后显示的也一定是当前阶段该有的名字。
 pub(crate) fn sync_display_names(ctx: &mut StableServerCtx<'_>) {
-    let Some(c) = sab_comps(ctx) else { return };
+    let Some(c) = sab_comps(ctx).or_else(|| sab_comps_all(ctx)) else {
+        return;
+    };
     let mut min_played = usize::MAX;
-    for cid in [c.s, c.a, c.b] {
-        let Some(v) = comp_mids(ctx, cid) else { return };
+    let mut sa_done = true;
+    for (idx, cid) in [c.s, c.a, c.b].iter().enumerate() {
+        let Some(v) = comp_mids(ctx, *cid) else { return };
         let end = v.len().min(45);
-        min_played = min_played.min(rr_played(ctx, &v[..end]));
+        let p = rr_played(ctx, &v[..end]);
+        min_played = min_played.min(p);
+        if idx < 2 && (end < 45 || p < 45) {
+            sa_done = false;
+        }
     }
-    if min_played >= RR_PER_ROUND {
+    if sa_done {
+        set_playoff_display(ctx);
+    } else if min_played >= RR_PER_ROUND {
         set_sab_display(ctx);
     } else {
         set_round1_display(ctx);
@@ -1331,17 +1358,21 @@ pub(crate) fn maybe_restore_fillers(ctx: &mut StableServerCtx<'_>) {
     if !RESTORE_FILLERS_AFTER_REGULAR {
         return;
     }
-    let mut t = std::time::Instant::now();
+    let mut t = if PERF_LOG {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
     let mut rb = String::new();
     let c_opt = sab_comps(ctx);
-    if PERF_LOG {
-        rb.push_str(&format!("sabc:{} ", t.elapsed().as_millis()));
-        t = std::time::Instant::now();
+    if let Some(ref mut ts) = t {
+        rb.push_str(&format!("sabc:{} ", ts.elapsed().as_millis()));
+        *ts = std::time::Instant::now();
     }
     let Some(c) = c_opt else { return };
     let tag_opt = comp_mids(ctx, c.s).and_then(|v| v.first().copied());
-    if PERF_LOG {
-        rb.push_str(&format!("mids:{} ", t.elapsed().as_millis()));
+    if let Some(ref ts) = t {
+        rb.push_str(&format!("mids:{} ", ts.elapsed().as_millis()));
     }
     let Some(tag) = tag_opt else {
         return;
@@ -1350,23 +1381,29 @@ pub(crate) fn maybe_restore_fillers(ctx: &mut StableServerCtx<'_>) {
     let mut t_rows = 0u128;
     let mut t_fill = 0u128;
     for (label, cid) in [("S", c.s), ("A", c.a), ("B", c.b)] {
-        let s0 = std::time::Instant::now();
+        let s0 = if PERF_LOG { Some(std::time::Instant::now()) } else { None };
         let Some(v) = comp_mids(ctx, cid) else { continue };
         if v.len() < 45 || v[..45].iter().any(|m| !is_played(ctx, *m)) {
-            t_scan += s0.elapsed().as_millis();
+            if let Some(ts) = s0 {
+                t_scan += ts.elapsed().as_millis();
+            }
             continue;
         }
-        t_scan += s0.elapsed().as_millis();
-        let s1 = std::time::Instant::now();
+        if let Some(ts) = s0 {
+            t_scan += ts.elapsed().as_millis();
+        }
+        let s1 = if PERF_LOG { Some(std::time::Instant::now()) } else { None };
         let rows = ctx
             .record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
             .map(|j| parse_standings(&j))
             .unwrap_or_default();
         if rows.len() >= 10 {
-            t_rows += s1.elapsed().as_millis();
+            if let Some(ts) = s1 {
+                t_rows += ts.elapsed().as_millis();
+            }
             continue;
         }
-        let s2 = std::time::Instant::now();
+        let s2 = if PERF_LOG { Some(std::time::Instant::now()) } else { None };
         // 引擎 finalize 时可能把积分表压回只剩季后赛球队（S/A 混编的容器甚至只剩
         // 两三行）。国际杯抽签按「每个联赛前 4」凑 16 队种子池，行数不足会让某个
         // 池子凑不满 4 队，抽签的兜底分配就会越界崩溃。所以只要常规赛 45 场打完，
@@ -1396,7 +1433,9 @@ pub(crate) fn maybe_restore_fillers(ctx: &mut StableServerCtx<'_>) {
             ids.truncate(10);
             write_standings_raw(ctx, cid, &ids);
         }
-        t_fill += s2.elapsed().as_millis();
+        if let Some(ts) = s2 {
+            t_fill += ts.elapsed().as_millis();
+        }
     }
     if PERF_LOG {
         let n = RF_TICKS.fetch_add(1, Ordering::Relaxed);
@@ -1419,111 +1458,9 @@ pub(crate) fn concrete_team(ctx: &StableServerCtx<'_>, mid: usize, field: &str) 
     parse_ids(&j[p..]).first().copied()
 }
 
-/// 国际杯抽签前，把 B 组被清空的 8 个季后赛槽位补成 8 场**已打完**的比赛。
-///
-/// 背景：B 组第二轮后全淘汰，我们把它本来的 8 个季后赛槽清空了（见 maybe_playoffs）。
-/// 引擎在联赛 finalize 时按 playoffs 算最终名次；空数组算不出名次，JP（TACJ）赛区
-/// 在国际杯种子分配里就一个队都取不到。5/4 的抽签把三个赛区的种子拼成 16 队池，
-/// 少 2 队时最后一池只有 2 队，兜底分配越界崩溃（index out of bounds: len 2 index 2）。
-///
-/// 修法：借用 B 组常规赛里已经打完的比赛当季后赛槽位。这些比赛本来就在积分表里，
-/// 只是多挂一个引用；8 个季后赛日（4/16..5/3）都已经过去，引擎不会重打 End 的比赛，
-/// 也不会把日期在过去的比赛排进赛程。槽位优先覆盖 B 组 6 支真队（挂名队本来
-/// 一场没打，引擎会按积分表把它们排在名次表后面），让 finalize 至少能算出
-/// 「季后赛参赛队」这一段名次，不再返回空名次表。
-pub(crate) fn maybe_fill_b_playoffs(ctx: &mut StableServerCtx<'_>) {
-    // B 一旦被 finalize，`sab_comps`（只看未 finalize 的容器）就返回 None。
-    // 赛季末重读档时正是这个状态，必须走 `sab_comps_all` 才能继续补槽。
-    let Some(c) = sab_comps(ctx).or_else(|| sab_comps_all(ctx)) else {
-        return;
-    };
-    let Some(mids) = comp_mids(ctx, c.b) else { return };
-    if mids.len() < 45 || mids[..45].iter().any(|m| !is_played(ctx, *m)) {
-        return;
-    }
-    // 赛季末再补：至少 4 个季后赛日打完之后。太早补会让 B 组的季后赛页
-    // 在季后赛期间显示 8 场常规赛。
-    let sp = comp_playoff_ids(ctx, c.s).unwrap_or_default();
-    if sp.iter().filter(|m| is_played(ctx, **m)).count() < 4 {
-        return;
-    }
-    let Some(name) = comp_league_name(ctx, c.b) else { return };
-    let Some(lid) = league_id_by_name(ctx, &name) else { return };
-    // 用跨 tick 的联赛分组表（原先这里全扫 120 个 Team 各读一次 `league_id`；
-    // 实测 2026-11-28 单这一项每帧 46~68ms，而 `maybe_playoffs` 尾巴里还会
-    // 再调一次本函数 ⇒ 一帧两遍）。
-    let teams: Vec<usize> = {
-        let table = league_team_table(ctx);
-        let (real, other) = table.get(&lid).cloned().unwrap_or_default();
-        let mut all = real;
-        all.extend(other);
-        all.sort_unstable();
-        all
-    };
-    if teams.len() < 10 {
-        return;
-    }
-    let mut po = comp_playoff_ids(ctx, c.b).unwrap_or_default();
-    // 引擎若已经塞了槽位，只补到 8 个，不动原有的。
-    let target = 8usize;
-    if po.len() >= target {
-        return;
-    }
-    let candidates: Vec<usize> = mids[..45]
-        .iter()
-        .copied()
-        .filter(|m| !po.contains(m) && is_played(ctx, *m))
-        .filter(|m| {
-            matches!(
-                (concrete_team(ctx, *m, "team1"), concrete_team(ctx, *m, "team2")),
-                (Some(x), Some(y)) if teams.contains(&x) && teams.contains(&y)
-            )
-        })
-        .collect();
-    let mut added: Vec<usize> = Vec::new();
-    let mut covered: Vec<usize> = po
-        .iter()
-        .flat_map(|m| {
-            [concrete_team(ctx, *m, "team1"), concrete_team(ctx, *m, "team2")]
-                .into_iter()
-                .flatten()
-        })
-        .collect();
-    // 第一遍：优先覆盖还没进过季后赛的队伍；第二遍：纯补长度。
-    for &mid in &candidates {
-        if po.len() + added.len() >= target {
-            break;
-        }
-        let (Some(x), Some(y)) = (
-            concrete_team(ctx, mid, "team1"),
-            concrete_team(ctx, mid, "team2"),
-        ) else {
-            continue;
-        };
-        if !covered.contains(&x) || !covered.contains(&y) {
-            added.push(mid);
-            if !covered.contains(&x) {
-                covered.push(x);
-            }
-            if !covered.contains(&y) {
-                covered.push(y);
-            }
-        }
-    }
-    for &mid in &candidates {
-        if po.len() + added.len() >= target {
-            break;
-        }
-        if !added.contains(&mid) {
-            added.push(mid);
-        }
-    }
-    if added.is_empty() {
-        return;
-    }
-    po.extend(added.iter().copied());
-    set_comp_playoffs(ctx, c.b, &po);
-}
+// v2.4.0：原 `maybe_fill_b_playoffs` 已彻底移除 —— `TACJ`（B 组）已并入 `region 1`、
+// `TACJ2`（K甲）独立守住 `region 5`（`div 0`），引擎国际杯抽签不再读取 `TACJ.playoffs`，
+// B 组永久保持 `playoffs = []`，彻底消灭假季后赛与假冠军。
 
 /// 把某容器的 standings key 集合整体换成 teams（全部 0-0）。
 /// 注意：这是**换 key 集合**，和每轮清零（保留原 key）不同 —— 引擎的 team→competition

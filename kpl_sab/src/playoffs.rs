@@ -1,51 +1,39 @@
 use crate::*;
 
-// ============================ 统一季后赛（S+A 12 队，B 组淘汰） ============================
+// ============================ 统一季后赛（S+A 10 队，A5/A6 与 B 组淘汰） ============================
 // 第三轮（45 场）全部打完后，按第三轮的 S/A 名次排季后赛：
-//   S1-S4 → 胜者组；S5/S6 → 败者组第二轮；A1-A4 → 败者组第一轮；A5/A6 淘汰。
+//   S1-S4 → 胜者组；S5/S6 → 败者组第二轮；A1-A4 → 败者组第一轮；A5/A6 淘汰（11-12 名）。
 // 胜者组第一轮败者 → 败者组第三轮；胜者组决赛败者 → 败者组决赛；胜者组冠军进总决赛。
 // 引擎给每个 LeagueCompetition 固定 8 个季后赛 Match 槽（日期 = 4/16..5/3 共 8 天），
-// 本 mod 接管 S/A 两个容器的 16 个槽（槽 k 固定是第 k 个季后赛日，一天一个容器一场）：
+// 本 mod 接管 S 容器 8 槽 + A 容器前 7 槽（共 15 场，取消冗余的 3-4 名赛，与真实 KPL 一致）：
 //   S 槽 0..7 = 胜者组R1a / 胜者组R1b / 败者组R2a / 胜者组R2 / 败者组R3a /
-//               败者组R4 / 败者组决赛 / 总决赛
-//   A 槽 0..7 = 败者组R1a / 败者组R1b / 败者组R2b / 9-10名 / 败者组R3b /
-//               7-8名 / 5-6名 / 3-4名
+//               败者组R4(败者殿军) / 败者组决赛(败者季军) / 总决赛(冠亚军)
+//   A 槽 0..6 = 败者组R1a / 败者组R1b / 败者组R2b / 9-10名 / 败者组R3b /
+//               7-8名 / 5-6名  （A 槽 7 闲置，停放 2099 并从 A.playoffs 摘除）
 // 依赖链保证上一轮总是早一天。A5/A6 不进季后赛（只排 11-12 名次，没有比赛）。
 // 队伍引用：已知的真队写死 {"Normal":id}；上一轮没打完时写引擎自己的
 // {"WinnerOf":mid} / {"LoserOf":mid}，每天 tick 都会重新算一遍（打完就换成真队）。
 pub(crate) const UNIFIED_PLAYOFFS: bool = true;
-/// 统一季后赛 16 场全部打完后，把 S 容器(comp 1)的 `playoffs` 数组重排成
-/// 引擎 6 队双败模板能正确读出 1-6 名的顺序（只改数组顺序，不改任何比分）。
-/// 目标槽序：[任意, 任意, #189(负者狼队), #188(负者EDG.M), 任意,
-///            #193(负者JDG), #194(负者TTG), #195(RW胜/AG负)]
-/// 引擎按 1=slot7胜者、2=slot7负者、3=slot6负者、4=slot5负者、
-/// 5/6=slot2/slot3负者(按积分排序) 计算，因此 5/6 会变成狼队/EDG.M。
+/// 在总决赛开打前将 S 容器的 `playoffs` 8 槽按引擎模板语义重排（适配 0.8.0 种子双败与
+/// 旧版双败），并临时写入 5-10 名 `standings` 顺序，使引擎原生结算 1-10 名奖金直接
+/// 进入俱乐部 `FinanceReport.incomes (IncomeType::Prize)`，赛后立即恢复原 S 组积分表。
 pub(crate) const ENCODE_S_RANKING: bool = true;
-/// A组(TACC2, league 7) 和 B组(TACJ, league 5) 不再单独发奖。
-/// 统一名次只在 S组(league 1) 的 prize_money 发一次，避免同一支队
-/// 在两张表里各拿一份（实测 TTG 3+5、JDG 1.5+2.5、RW 10+0.8）。
-/// B组 playoffs 被清空、1-6 名取不到，本来也发不出。
+/// 仅清零 A组(TACC2) 与 B组(TACJ) 奖金表防重复发奖；S组(TACC) 同步为 KPL 10 档阶梯
+/// 奖金表，由引擎原生写入收支明细；同时将年度总决赛(Champions) 提档。
 pub(crate) const ZERO_AB_PRIZES: bool = true;
-/// 季后赛 16 场全部打完后，按真实比赛结果（含 7-8、9-10 名排位赛）推一条
-/// 「KPL 最终名次」新闻。引擎自带的冠军新闻 7-10 名读的是积分榜，会列出
-/// 挂名队；这条新闻给出权威的完整 1-10 名（1-6 双败、7-10 排位赛）。
+/// 季后赛 15 场全部打完后，按真实比赛结果（含 5-10 名排位赛）推一条
+/// 「KPL 最终名次」新闻。
 pub(crate) const PUSH_RANK_NEWS: bool = true;
 
-/// 奖金由 mod 自己发（`Team.total_balance`），不再依赖引擎的 `League.prize_money`。
-///
-/// 原因（2026-11-22 实测，当时 0.6.5 引擎）：引擎的 `prize_money` 是**定长 5 档**，只认 1–5 名；
-/// 0.8.0 引擎一级联赛已扩成 10 档（次级仍 5 档），但 A/B 组仍被 `zero_ab_prizes` 清零；
-/// 我们的统一季后赛是 1–10 名（1–6 双败 + 7–10 排位赛），6 名以后结构上发不出钱。
-/// 而 A/B 两张表又被 `ZERO_AB_PRIZES` 清零，实测存档里 TACJ 和 TACC2 都是
-/// `[0,0,0,0,0]` —— 除 S 组前 5 名外全联盟一分钱没有。
-///
-/// 数额口径（用户 2026-11-22 定）：按游戏 S 组的 5 档数值
-/// `10 / 5 / 3 / 1.5 / 0.8`（单位：亿），摊到 10 个名次上：
-///   第 1 名 → 10；第 2 名 → 5；第 3/4/5 名 → 3；第 6/7/8 名 → 1.5；第 9/10 名 → 0.8。
-/// 11/12 名（A5/A6，第二轮后淘汰、不进季后赛）不发。幂等键 `prize_paid_{tag}`。
+/// v2.3.0：优先由引擎在 Day 7 总决赛后按 `TACC.prize_money`（10 档）原生发奖并写入
+/// 财务收支明细（`native_prize_armed_{tag}` 武装），`pay_prizes` 负责推送人民币口径
+/// 公告新闻；仅对旧档未武装且未发过奖的赛季走 `Team.total_balance` 兜底补发。
 pub(crate) const PAY_PRIZES: bool = true;
-/// 每个名次对应的奖金（亿），索引 = 名次 - 1；第 11/12 名不在表里 = 0。
-pub(crate) const PRIZE_BY_RANK: [f64; 10] = [10.0, 5.0, 3.0, 3.0, 3.0, 1.5, 1.5, 1.5, 0.8, 0.8];
+/// KPL 1–10 名阶梯递减奖金（单位：亿韩元），索引 = 名次 - 1；第 11–18 名 = 0。
+/// 合计 28.1 亿韩元（约 2433 万人民币），每一场排位赛均有明确奖金差。
+pub(crate) const PRIZE_BY_RANK: [f64; 10] = [10.0, 5.0, 3.5, 2.5, 2.0, 1.5, 1.2, 1.0, 0.8, 0.6];
+/// 年度总决赛（Champions）提档奖金（单位：亿韩元，前 5 档）：35 / 18 / 9 / 5 / 2.5。
+pub(crate) const CHAMPIONS_PRIZE_MONEY: [f64; 5] = [35.0, 18.0, 9.0, 5.0, 2.5];
 /// 发奖失败最多重试几次（每个管理 tick 一次）。全部到账或放弃后才推新闻。
 pub(crate) const PRIZE_MAX_TRIES: usize = 8;
 
@@ -56,7 +44,8 @@ pub(crate) enum PoSrc {
     Lose(usize),
 }
 
-/// 16 场季后赛蓝图（索引 = 槽位顺序：S0,A0,S1,A1,...），Win/Lose 指向蓝图索引。
+/// 15 场 KPL 统一季后赛蓝图（索引 = 槽位顺序：S0,A0,S1,A1,...,S6,A6,S7），Win/Lose 指向蓝图索引。
+/// 取消冗余的第 16 场 3-4 名赛：败者组决赛败者直接拿季军、败者组 R4 败者直接拿殿军。
 pub(crate) fn po_plan(s: &[usize], a: &[usize]) -> Option<Vec<(PoSrc, PoSrc, &'static str)>> {
     if s.len() < 6 || a.len() < 6 {
         return None;
@@ -80,7 +69,6 @@ pub(crate) fn po_plan(s: &[usize], a: &[usize]) -> Option<Vec<(PoSrc, PoSrc, &'s
         (PoSrc::Win(10), PoSrc::Lose(6), "败者组决赛"),
         (PoSrc::Lose(8), PoSrc::Lose(9), "5-6名"),
         (PoSrc::Win(6), PoSrc::Win(12), "总决赛"),
-        (PoSrc::Lose(12), PoSrc::Lose(10), "3-4名"),
     ])
 }
 
@@ -89,17 +77,42 @@ pub(crate) fn comp_playoff_ids(ctx: &StableServerCtx<'_>, cid: usize) -> Option<
         .map(|j| parse_ids(&j))
 }
 
-/// 按 16 场季后赛的真实结果算出 1-10 名（A5/A6 不在表里 = 淘汰、无排名）。
+/// 统一季后赛是否已全部完赛（v2.3.0 15 场口径：slot 0..14 全 End）。
+pub(crate) fn playoff_all_played(ctx: &StableServerCtx<'_>, po_mids: &[usize]) -> bool {
+    po_mids.len() >= 15 && po_mids[..15].iter().all(|m| is_played(ctx, *m))
+}
+
+/// 按统一季后赛真实结果算出 1-10 名（A5/A6 不在表里 = 淘汰、11-12 名）。
 ///
-/// 引用顺序见 `po_plan`：`po_mids[14]` 总决赛、`[15]` 3-4 名、`[13]` 5-6 名、
-/// `[11]` 7-8 名、`[7]` 9-10 名。每一场：胜者拿奇数名次、负者拿下一个。
-/// 任何一场没打完就返回 None（名次还没定，不能发奖）。
+/// 兼容两代口径：
+/// - v2.3.0 15 场制：`[14]` 总决赛(1/2)、`[12]` 败决负者(3)、`[10]` 败者组R4负者(4)、
+///   `[13]` 5-6 名、`[11]` 7-8 名、`[7]` 9-10 名；
+/// - 历史旧档 16 场制：若 `po_mids[15]`（旧版 3-4 名赛）**已完赛**，保留该场胜负作为 3/4 名，
+///   不篡改老存档历史赛季排名。
 pub(crate) fn final_ranking(ctx: &StableServerCtx<'_>, po_mids: &[usize]) -> Option<Vec<usize>> {
-    let pairs = [
-        po_mids[14], po_mids[15], po_mids[13], po_mids[11], po_mids[7],
-    ];
+    if po_mids.len() < 15 {
+        return None;
+    }
     let mut out = Vec::with_capacity(10);
-    for mid in pairs {
+    // 1-2 名：总决赛
+    let (w1, _, _) = match_result(ctx, po_mids[14])?;
+    let l2 = po_loser_of(ctx, po_mids[14])?;
+    out.push(w1);
+    out.push(l2);
+    // 3-4 名：若历史旧档已打完第 16 场 3-4 名赛，则沿用该场；否则按标准双败取败决/R4 败者。
+    if po_mids.len() >= 16 && is_played(ctx, po_mids[15]) {
+        let (w3, _, _) = match_result(ctx, po_mids[15])?;
+        let l4 = po_loser_of(ctx, po_mids[15])?;
+        out.push(w3);
+        out.push(l4);
+    } else {
+        let r3 = po_loser_of(ctx, po_mids[12])?;
+        let r4 = po_loser_of(ctx, po_mids[10])?;
+        out.push(r3);
+        out.push(r4);
+    }
+    // 5-10 名：5-6、7-8、9-10 排位赛
+    for mid in [po_mids[13], po_mids[11], po_mids[7]] {
         let (w, _, _) = match_result(ctx, mid)?;
         let l = po_loser_of(ctx, mid)?;
         out.push(w);
@@ -107,12 +120,103 @@ pub(crate) fn final_ranking(ctx: &StableServerCtx<'_>, po_mids: &[usize]) -> Opt
     }
     // 重复 = 引用没解析成真队（同一支队出现在两个名次），不能发奖。
     // ⚠️ 不能额外要求 `t > 0`：T1 的 team id 就是 0（实测 dump `#1 T1 (0)`）。
-    // 这条曾经让任何含 id 0 队的名次整份作废。
     let mut seen = HashSet::new();
     if !out.iter().all(|t| seen.insert(*t)) {
         return None;
     }
     Some(out)
+}
+
+/// 纯逻辑：将统一季后赛 `po_mids` 映射为引擎 S 容器 8 槽编码顺序。
+///
+/// - 0.8.0 种子双败（`seeded == true`）：引擎按 `slot7` 胜/负 = 1/2、`slot6` 负 = 3、
+///   `slot5` 负 = 4、`slot0/slot1` 负 = 5/6（按 `standings` 顺序区分 5 与 6）。
+/// - 旧版 6 队双败（`seeded == false`）：5/6 在 `slot2/slot3`，其余相同。
+/// - 无论哪代引擎，`slot7` 恒为 `po_mids[14]`（总决赛），因此在 Day 7 总决赛开打前
+///   提前排好也不会影响当天总决赛调度；且 5/6 名精确使用败者组 R3 两场（`po_mids[8/9]`），
+///   它们的负者恰好是参加 5-6 名排位赛的两支队。
+pub(crate) fn encode_s_playoffs_order(po_mids: &[usize], seeded: bool) -> [usize; 8] {
+    if seeded {
+        [
+            po_mids[8],
+            po_mids[9],
+            po_mids[0],
+            po_mids[2],
+            po_mids[6],
+            po_mids[10],
+            po_mids[12],
+            po_mids[14],
+        ]
+    } else {
+        [
+            po_mids[0],
+            po_mids[2],
+            po_mids[8],
+            po_mids[9],
+            po_mids[6],
+            po_mids[10],
+            po_mids[12],
+            po_mids[14],
+        ]
+    }
+}
+
+/// Day 7 总决赛开打前（`po_mids[0..14]` 全完赛、`po_mids[14]` 未完赛）算出前 10 队列：
+/// `[决赛队1, 决赛队2, 第3名, 第4名, 第5名, 第6名, 第7名, 第8名, 第9名, 第10名]`。
+pub(crate) fn pre_final_top10(ctx: &StableServerCtx<'_>, po_mids: &[usize]) -> Option<[usize; 10]> {
+    if po_mids.len() < 15 || !po_mids[..14].iter().all(|&m| is_played(ctx, m)) {
+        return None;
+    }
+    let f1 = po_team(ctx, po_mids[14], "team1")?;
+    let f2 = po_team(ctx, po_mids[14], "team2")?;
+    let r3 = po_loser_of(ctx, po_mids[12])?;
+    let r4 = po_loser_of(ctx, po_mids[10])?;
+    let (r5, _, _) = match_result(ctx, po_mids[13])?;
+    let r6 = po_loser_of(ctx, po_mids[13])?;
+    let (r7, _, _) = match_result(ctx, po_mids[11])?;
+    let r8 = po_loser_of(ctx, po_mids[11])?;
+    let (r9, _, _) = match_result(ctx, po_mids[7])?;
+    let r10 = po_loser_of(ctx, po_mids[7])?;
+    let arr = [f1, f2, r3, r4, r5, r6, r7, r8, r9, r10];
+    let mut seen = HashSet::new();
+    if !arr.iter().all(|t| seen.insert(*t)) {
+        return None;
+    }
+    Some(arr)
+}
+
+/// 纯逻辑：为 Day 7 原生结算构造临时 `S.standings` JSON。
+///
+/// 10 支真队按 `[决赛1, 决赛2, 3, 4, 5, 6, 7, 8, 9, 10]` 赋递减胜场 `20..=11`，
+/// 保证引擎：① 在 5/6 名同档比较时严格将 5 名排在 6 名之前；② 取季后赛外剩余 4 队
+/// 作为 7/8/9/10 名时与排位赛真实结果完全一致。总决赛后立即恢复备份。
+pub(crate) fn build_temp_s_standings_json(top10: &[usize; 10]) -> String {
+    let mut entries: Vec<(usize, i64)> = top10
+        .iter()
+        .enumerate()
+        .map(|(i, &tid)| (tid, 20 - i as i64))
+        .collect();
+    entries.sort_by_key(|(tid, _)| *tid);
+    let body = entries
+        .into_iter()
+        .map(|(tid, w)| {
+            format!(
+                "\"{}\":{{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":0,\"set_lose\":0,\"set_win\":{},\"win\":{}}}",
+                tid,
+                w * 3,
+                w
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{{}}}", body)
+}
+
+/// 查容器的 `seeded_double_elimination` 开关（0.8.0 默认 true，0.6.5/旧档缺失时按 false）。
+pub(crate) fn comp_is_seeded_de(ctx: &StableServerCtx<'_>, cid: usize) -> bool {
+    ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "seeded_double_elimination")
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false)
 }
 
 
@@ -159,11 +263,8 @@ pub(crate) const QUAL_BOARD_KEY: &str = "kpl_qual_board";
 ///
 /// 和 `publish_annual_board` 一样：内容没变就不写存档（写一次会把存档标脏）。
 pub(crate) fn publish_qual_board(ctx: &mut StableServerCtx<'_>) {
-    // 找本届 tag：和 `maybe_qualification` 同一套（S 容器首场 id）。
-    let tag = sab_comps(ctx)
-        .or_else(|| sab_comps_all(ctx))
-        .and_then(|c| comp_mids(ctx, c.s))
-        .and_then(|v| v.first().copied());
+    // 找本届 tag：与 `maybe_qualification` 统一使用 `current_qual_tag`。
+    let tag = current_qual_tag(ctx);
 
     let mut out = String::new();
     let mut body = String::new();
@@ -219,43 +320,159 @@ pub(crate) fn publish_qual_board(ctx: &mut StableServerCtx<'_>) {
 /// SAB 各组当前积分表的存档键（「综合赛制」面板的常规赛页）。
 pub(crate) const SAB_BOARD_KEY: &str = "kpl_sab_board";
 
+/// 纯逻辑：Day 7 总决赛结束后恢复 `S.standings` 时，保留 S 组 6 支真队真实常规赛战绩，
+/// 同时用季后赛 4 支 A 组战队（`a_top4`）替代 4 支挂名队填入后 4 席。
+/// 这样 A 组黑马夺冠/亚军也能 100% 记入球队奖杯柜并正常触发赞助商夺冠/名次奖金，
+/// 且 `S.standings` 保持满 10 队，不会被 `maybe_restore_fillers` 回写挂名队。
+pub(crate) fn restore_s_standings_with_a_playoff_teams(
+    bak_json: &str,
+    a_top4: &[usize],
+    fillers: &HashSet<usize>,
+) -> String {
+    let Some(JVal::Obj(entries)) = jval_parse(bak_json) else {
+        return bak_json.to_string();
+    };
+    let mut kept: Vec<(usize, JVal)> = Vec::with_capacity(10);
+    let mut present: HashSet<usize> = HashSet::with_capacity(10);
+    for (k, v) in entries {
+        if let Ok(tid) = k.parse::<usize>() {
+            if fillers.contains(&tid) {
+                continue;
+            }
+            if present.insert(tid) {
+                kept.push((tid, v));
+            }
+        }
+    }
+    let zero_row = || {
+        JVal::Obj(vec![
+            ("assist".into(), JVal::Int(0)),
+            ("death".into(), JVal::Int(0)),
+            ("kill".into(), JVal::Int(0)),
+            ("lose".into(), JVal::Int(0)),
+            ("set_lose".into(), JVal::Int(0)),
+            ("set_win".into(), JVal::Int(0)),
+            ("win".into(), JVal::Int(0)),
+        ])
+    };
+    for &atid in a_top4.iter().take(4) {
+        if kept.len() >= 10 {
+            break;
+        }
+        if present.insert(atid) {
+            kept.push((atid, zero_row()));
+        }
+    }
+    kept.sort_by_key(|(tid, _)| *tid);
+    let out_entries: Vec<(String, JVal)> = kept
+        .into_iter()
+        .map(|(tid, v)| (tid.to_string(), v))
+        .collect();
+    jval_to_string(&JVal::Obj(out_entries))
+}
+
 /// 把 S/A/B 三组当前积分落盘给客户端。
 ///
-/// 格式（制表符分隔，首行是版本标记）：
-///   v1
+/// 格式（制表符分隔，首行是版本标记 + 常规赛轮次 1/2/3）：
+///   v2\t<round>
 ///   <组>\t<组内名次>\t<队伍 id>\t<胜>\t<负>\t<小局胜>\t<小局负>\n…
-///   组 = S / A / B
+///   组 = S / A / B（客户端在 round == 1 时显示为「一组 / 二组 / 三组」）
 ///
 /// 名次用 `standings_ranked`（真队优先 → 胜场 → set 差），和决定季后赛席位的
 /// `po_plan` 是同一个口径 —— 否则面板上第 6 名和真正进季后赛的第 6 名可能不同，
 /// 玩家会以为面板错了。挂名队（0-0 的 DSM/YTG…）不打季后赛，这里也不列。
-///
-/// 赛季还没开打/已换季后 `sab_comps` 可能为 None：那就发一份空表（只留 `v1`），
-/// 客户端会显示「尚未开赛」，而不是留着上一届的旧数据。
+/// Day 7 赛后 `S.standings` 会含 `A1..A4`（用于 A 组奖杯/赞助归属），此处严格按
+/// `po_s_{tag}` 或排除 A 组队并上限 6 队过滤，绝不在 S 列重复显示 A 组队。
 pub(crate) fn publish_sab_board(ctx: &mut StableServerCtx<'_>) {
-    let mut out = String::from("v1\n");
+    let mut round: usize = 3;
+    let mut body = String::new();
     if let Some(c) = sab_comps(ctx).or_else(|| sab_comps_all(ctx)) {
+        let mut min_played = usize::MAX;
+        for cid in [c.s, c.a, c.b] {
+            if let Some(v) = comp_mids(ctx, cid) {
+                let end = v.len().min(45);
+                min_played = min_played.min(rr_played(ctx, &v[..end]));
+            }
+        }
+        round = if min_played == usize::MAX || min_played < RR_PER_ROUND {
+            1
+        } else if min_played < RR_PER_ROUND * 2 {
+            2
+        } else {
+            3
+        };
+        let s_tag = comp_mids(ctx, c.s).and_then(|v| v.first().copied());
+        // Day 7 总决赛前临时替换 S.standings 时，优先从备份恢复真实 S 组常规赛积分，避免面板抖动。
+        let s_bak_rows = s_tag
+            .and_then(|tag| ctx.save_get_string(&format!("po_s_standings_bak_{}", tag)))
+            .map(|j| {
+                let mut rows = parse_standings(&j);
+                let filler: HashMap<usize, bool> = rows
+                    .iter()
+                    .map(|r| (r.team, seat_of(ctx, r.team) == Seat::Filler12))
+                    .collect();
+                rank_rows(&mut rows, &filler);
+                rows
+            });
+        // 季后赛快照里的真实 6 支 S 组队（Day 7 后 S.standings 含 A1..A4，靠它严格限定 S 列只显示 S6）。
+        let s_po_allow: Option<HashSet<usize>> = s_tag
+            .and_then(|tag| save_id_list(ctx, &format!("po_s_{}", tag)))
+            .map(|ids| {
+                ids.into_iter()
+                    .filter(|&t| seat_of(ctx, t) != Seat::Filler12)
+                    .take(6)
+                    .collect::<HashSet<_>>()
+            })
+            .filter(|s| s.len() == 6);
+        let a_rows = standings_ranked(ctx, c.a);
+        let a_real_set: HashSet<usize> = a_rows
+            .iter()
+            .map(|r| r.team)
+            .filter(|&t| seat_of(ctx, t) != Seat::Filler12)
+            .collect();
         for (tag, cid) in [("S", c.s), ("A", c.a), ("B", c.b)] {
+            let rows = if tag == "S" {
+                s_bak_rows.clone().unwrap_or_else(|| standings_ranked(ctx, cid))
+            } else if tag == "A" {
+                a_rows.clone()
+            } else {
+                standings_ranked(ctx, cid)
+            };
             let mut rank = 0;
-            for r in standings_ranked(ctx, cid) {
+            for r in rows {
                 if seat_of(ctx, r.team) == Seat::Filler12 {
                     continue; // 挂名队不进榜（和 po_plan 取前 6 的口径一致）
                 }
+                if tag == "S" {
+                    if let Some(ref allow) = s_po_allow {
+                        if !allow.contains(&r.team) {
+                            continue;
+                        }
+                    } else if a_real_set.contains(&r.team) {
+                        continue;
+                    }
+                    if rank >= 6 {
+                        break;
+                    }
+                }
                 rank += 1;
-                out.push_str(&format!(
+                body.push_str(&format!(
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     tag, rank, r.team, r.win, r.lose, r.set_win, r.set_lose
                 ));
             }
         }
     }
+    let out = format!("v2\t{}\n{}", round, body);
     if ctx.save_get_string(SAB_BOARD_KEY).as_deref() != Some(out.as_str()) {
         ctx.save_set_string(SAB_BOARD_KEY, &out);
     }
 }
 
-/// 找 "Masters" 这个 Tournament 下已 finalize 的 TournamentCompetition。
+/// 找当年 "Masters" 这个 Tournament 下已 finalize 的 TournamentCompetition。
+/// 按当前赛季年份隔离，防止新一年春季赛刚打完时误把去年大师赛积分算进今年年总榜。
 pub(crate) fn find_masters_comp(ctx: &StableServerCtx<'_>) -> Option<usize> {
+    let want_year = current_season_year(ctx);
     for tid in ctx.record_ids(RecordKindV1::Tournament) {
         if ctx
             .record_get_string(RecordKindV1::Tournament, tid, "name")
@@ -273,9 +490,15 @@ pub(crate) fn find_masters_comp(ctx: &StableServerCtx<'_>) -> Option<usize> {
                 .record_get_json(RecordKindV1::TournamentCompetition, cid, "finalized")
                 .map(|s| s.trim() == "true")
                 .unwrap_or(false);
-            if fin {
-                best = Some(best.map_or(cid, |b: usize| b.max(cid)));
+            if !fin {
+                continue;
             }
+            if let (Some(ref wy), Some(day)) = (&want_year, comp_first_day(ctx, cid)) {
+                if !day.starts_with(wy.as_str()) {
+                    continue;
+                }
+            }
+            best = Some(best.map_or(cid, |b: usize| b.max(cid)));
         }
         if let Some(b) = best {
             return Some(b);
@@ -284,16 +507,59 @@ pub(crate) fn find_masters_comp(ctx: &StableServerCtx<'_>) -> Option<usize> {
     None
 }
 
-/// 按名次发奖：改 `Team.total_balance`（单位与 games 内一致），并推一条明细新闻。
-/// 幂等：赛季标记 `prize_paid_{tag}` 写过就跳过。
-///
-/// 读数用 `team_get_json("total_balance")` 再按数字原样加（不假设是整数还是浮点，
-/// 也不假设单位 —— 只做「当前值 + 奖金」）。
+/// 奖金结算公告与旧档兜底：
+/// - 新流程（`native_prize_armed_{tag}` 已武装）：Day 7 总决赛结束时引擎已按 `TACC.prize_money`
+///   （10 档阶梯表）原生给 1-10 名加余额并写入 `FinanceReport.incomes (IncomeType::Prize)`；
+///   此处绝不重复改 `total_balance`，只推送清晰的人民币口径明细新闻并标记 `prize_paid_{tag}="native"`。
+/// - 旧档/异常兜底（未武装且未发过奖）：沿用回读校验路径直接补发 `Team.total_balance`。
 pub(crate) fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: usize) {
     let key = format!("prize_paid_{}", tag);
     if ctx.save_get_string(&key).is_some() {
         return;
     }
+    let Some(ranking) = final_ranking(ctx, po_mids) else {
+        return;
+    };
+    let prize_summary = format!(
+        "阶梯口径（人民币）：1 名 {} 万、2 名 {} 万、3 名 {} 万、4 名 {} 万、5 名 {} 万、\
+         6 名 {} 万、7 名 {} 万、8 名 {} 万、9 名 {} 万、10 名 {} 万；11–18 名不发奖金。",
+        yi_to_wan(PRIZE_BY_RANK[0]),
+        yi_to_wan(PRIZE_BY_RANK[1]),
+        yi_to_wan(PRIZE_BY_RANK[2]),
+        yi_to_wan(PRIZE_BY_RANK[3]),
+        yi_to_wan(PRIZE_BY_RANK[4]),
+        yi_to_wan(PRIZE_BY_RANK[5]),
+        yi_to_wan(PRIZE_BY_RANK[6]),
+        yi_to_wan(PRIZE_BY_RANK[7]),
+        yi_to_wan(PRIZE_BY_RANK[8]),
+        yi_to_wan(PRIZE_BY_RANK[9]),
+    );
+    // 原生通道已武装：引擎已完成 1-10 名原生发奖并记入财务「奖金收入」明细，只发明细公告不重复加钱。
+    if ctx
+        .save_get_string(&format!("native_prize_armed_{}", tag))
+        .is_some()
+    {
+        let mut lines = String::new();
+        for (i, &t) in ranking.iter().enumerate() {
+            let amount = PRIZE_BY_RANK.get(i).copied().unwrap_or(0.0);
+            lines.push_str(&format!(
+                "{}. {}：+{} 万元\n",
+                i + 1,
+                team_name(ctx, t),
+                yi_to_wan(amount)
+            ));
+        }
+        let content = format!(
+            "KPL 赛季奖金已由联赛原生结算并计入俱乐部财务「奖金收入」明细：\n{}\n{}",
+            lines, prize_summary
+        );
+        for &tid in &all_real_kpl_team_ids(ctx) {
+            ctx.news_push(tid, "KPL 奖金发放", &content, "KPL");
+        }
+        ctx.save_set_string(&key, "native");
+        return;
+    }
+
     // 失败重试：写记录偶尔会失败（比如赛季末引擎正在重建 Team 表）。最多试
     // `PRIZE_MAX_TRIES` 次，免得每个 tick 都重试、每次重试都推一条新闻。
     let try_key = format!("prize_try_{}", tag);
@@ -304,11 +570,7 @@ pub(crate) fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: 
     if tries >= PRIZE_MAX_TRIES {
         return;
     }
-    let Some(ranking) = final_ranking(ctx, po_mids) else {
-        return;
-    };
-    // ⚠️ 重试不能重复发：第 1 次可能 8 队成功 2 队失败，第 2 次重来会把那 8 队
-    // 再发一遍。所以已到账的队 id 逐个记进 `prize_done_{tag}`，重试时跳过。
+    // ⚠️ 重试不能重复发：已到账的队 id 逐个记进 `prize_done_{tag}`，重试时跳过。
     let done_key = format!("prize_done_{}", tag);
     let mut paid: HashSet<usize> = ctx
         .save_get_string(&done_key)
@@ -333,9 +595,6 @@ pub(crate) fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: 
         }
         let before = ctx.team_get_json(t, "total_balance");
         let after = before.as_deref().and_then(|b| add_amount(b, amount));
-        // ⚠️ 写完必须回读校验：`total_balance` 能不能写是推断的（exe 字段表里有
-        // 这个名字，但没实测过写路径）。`team_set_json` 返回 true 只代表调用成功，
-        // 不代表字段真的变了。不回读就可能「新闻说发了、钱没到」。
         let ok = match (&after, before.as_deref()) {
             (Some(a), Some(b)) => {
                 let wrote = ctx.team_set_json(t, "total_balance", a);
@@ -357,8 +616,6 @@ pub(crate) fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: 
             _ => false,
         };
         if ok {
-            // 新闻里带上回读到的实际余额，玩家/我都能直接核对钱有没有进账。
-            // 余额是内部单位，也换成人民币万元再显示（与游戏界面同口径）。
             let bal_wan = ctx
                 .team_get_json(t, "total_balance")
                 .and_then(|s| s.trim().parse::<f64>().ok())
@@ -376,7 +633,9 @@ pub(crate) fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: 
             ));
         } else {
             failed += 1;
-            let raw = before.map(|b| b.trim().to_string()).unwrap_or_else(|| "读取失败".into());
+            let raw = before
+                .map(|b| b.trim().to_string())
+                .unwrap_or_else(|| "读取失败".into());
             lines.push_str(&format!(
                 "{}. {}：应发 {} 万元，未到账（资金字段原值={}）\n",
                 i + 1,
@@ -386,21 +645,11 @@ pub(crate) fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: 
             ));
         }
     }
-    // 只有全部到账才收工；有失败就留着重试。最后一次尝试仍然失败时也推新闻，
-    // 否则玩家永远不知道钱没发。
     let give_up = failed > 0 && tries + 1 >= PRIZE_MAX_TRIES;
     if failed == 0 || give_up {
         let mut content = format!(
-            "KPL 赛季奖金已发放（按最终名次）：\n{}\n\
-             数额口径（人民币）：1 名 {} 万元、2 名 {} 万元、3-5 名 {} 万元、\
-             6-8 名 {} 万元、9-10 名 {} 万元；\
-             11-12 名（A5/A6）第二轮后淘汰，不发奖金。",
-            lines,
-            yi_to_wan(PRIZE_BY_RANK[0]),
-            yi_to_wan(PRIZE_BY_RANK[1]),
-            yi_to_wan(PRIZE_BY_RANK[2]),
-            yi_to_wan(PRIZE_BY_RANK[5]),
-            yi_to_wan(PRIZE_BY_RANK[8])
+            "KPL 赛季奖金已发放（旧档兜底按最终名次补发）：\n{}\n{}",
+            lines, prize_summary
         );
         if failed > 0 {
             content.push_str(&format!(
@@ -422,22 +671,19 @@ pub(crate) fn pay_prizes(ctx: &mut StableServerCtx<'_>, po_mids: &[usize], tag: 
     }
 }
 
-/// 「当前值 + 奖金」。保留原始字面量格式：整数就写整数，带小数点就写浮点。
-/// ⚠️ 单位换算：奖金表按游戏 UI 的「亿」（1 亿 = 1e8 韩元）计。`data_setting` 里
-/// 球队 `money` 也是这个量纲（北京JDG money=116 = 116 亿），而 `prize_money`
-/// 就是 `[10,5,3,1.5,0.8]` 亿。但 `total_balance` 的存储量纲**没实测过** —— 可能是
-/// 亿，也可能是原始韩元。所以按数值大小判：>= 1e6 视为原始单位（×1e8），
-/// 否则视为亿（×1）。判错的最坏后果只是奖金多/少 1e8 倍，而回读校验会把它
-/// 当成没到账 → 不写 paid 键 → 也绝不重复发。
+/// 「当前余额 + 奖金（亿）」。
+/// `Team.total_balance` 实测恒为原始内部韩元单位（1 亿 = `1e8`，如 LGD 8,400,965,107.58）。
+/// v2.3.0 修复旧版 `|v| < 1e6` 误按 `1.0` 缩放导致濒临破产/负余额俱乐部少发 `1e8` 倍的缺陷：
+/// 统一固定按 `1e8` 换算。保留整数/浮点字面量风格。
 pub(crate) fn add_amount(cur: &str, amount: f64) -> Option<String> {
     let t = cur.trim();
     let v: f64 = t.parse().ok()?;
-    let scale = if v.abs() >= 1e6 { 1e8 } else { 1.0 };
-    let sum = v + amount * scale;
-    Some(if t.contains('.') || (amount * scale).fract() != 0.0 {
+    let delta = amount * 1.0e8;
+    let sum = v + delta;
+    Some(if t.contains('.') || delta.fract() != 0.0 {
         format!("{}", sum)
     } else {
-        format!("{}", sum as i64)
+        format!("{}", sum.round() as i64)
     })
 }
 
@@ -642,28 +888,103 @@ pub(crate) fn zero_prize_json(cur: &str) -> Option<String> {
     Some(out)
 }
 
-/// 把 CN 三个联赛(1=S / 5=B / 7=A)的引擎奖金表清零 —— 奖金改由 `pay_prizes`
-/// 直接发到球队资金，按官方 1-10 名（0.8.0 引擎已有 10 档，但 A/B 会被并进
-/// 同一张名次表、sab 名次和引擎名次也不一致）。
-/// 不清零就会重复发：引擎按它自己的名次发一次，mod 再按官方名次发一次。
-/// 幂等：已经是 0 就不重复写。
+/// 纯逻辑：把奖金数组格式化为 JSON（保留一位小数，便于与原版 JSON 兼容）。
+pub(crate) fn format_prize_json(vals: &[f64]) -> String {
+    let body = vals
+        .iter()
+        .map(|v| format!("{:.1}", v))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{}]", body)
+}
+
+/// 纯逻辑：比较当前 JSON 奖金表是否与目标切片数值一致（忽略 `10` 与 `10.0` 字面差异）。
+pub(crate) fn prize_json_matches(cur: &str, want: &[f64]) -> bool {
+    let t = cur.trim();
+    let Some(inner) = t.strip_prefix('[').and_then(|x| x.strip_suffix(']')) else {
+        return false;
+    };
+    let parsed: Vec<f64> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.parse::<f64>().ok())
+        .collect();
+    if parsed.len() != want.len() {
+        return false;
+    }
+    parsed
+        .iter()
+        .zip(want.iter())
+        .all(|(a, b)| (a - b).abs() < 1e-6)
+}
+
+/// 同步 KPL 与年度总决赛奖金表（幂等 + 跨 tick 缓存，旧档自动升级）：
+/// - `TACC`（S 组）：写入 KPL 1–10 名阶梯递减奖金表（原生进 `FinanceReport.incomes`）；
+/// - `TACC2`（A 组）/ `TACJ`（B 组）：清零防重复发奖（`TACJ2` K甲 保留原版奖金）；
+/// - `Tournament("Champions")`（年度总决赛）：若本年年总尚未 `finalized`，同步提档至
+///   `[35.0, 18.0, 9.0, 5.0, 2.5]` 亿韩元（`Masters` 保持原档）。
 pub(crate) fn zero_ab_prizes(ctx: &mut StableServerCtx<'_>) {
     if !ZERO_AB_PRIZES {
         return;
     }
-    // TACC(S) / TACJ(B) / TACC2(A) 三张表都清零。TACJ2(K甲) 保留引擎奖金。
-    // 用联赛名查 id，不硬编码 —— data_setting 改顺序后硬编码会静默清错联赛。
-    let lids: Vec<usize> = ["TACC", "TACJ", "TACC2"]
-        .iter()
-        .filter_map(|n| league_id_by_name(ctx, n))
-        .collect();
-    for lid in lids {
+    if lock_played().prizes_zeroed {
+        return;
+    }
+    let mut touched_any = false;
+    // 1) TACC (S 组) 写入 10 档阶梯递减奖金表
+    if let Some(s_lid) = league_id_by_name(ctx, "TACC") {
+        touched_any = true;
+        let cur = ctx
+            .record_get_json(RecordKindV1::League, s_lid, "prize_money")
+            .unwrap_or_default();
+        if !prize_json_matches(&cur, &PRIZE_BY_RANK) {
+            let want = format_prize_json(&PRIZE_BY_RANK);
+            rec_set_json(ctx, RecordKindV1::League, s_lid, "prize_money", &want);
+        }
+    }
+    // 2) TACC2 (A 组) 与 TACJ (B 组) 清零防重复发奖
+    for name in ["TACJ", "TACC2"] {
+        let Some(lid) = league_id_by_name(ctx, name) else {
+            continue;
+        };
+        touched_any = true;
         let cur = ctx
             .record_get_json(RecordKindV1::League, lid, "prize_money")
             .unwrap_or_default();
         if let Some(zero) = zero_prize_json(&cur) {
             rec_set_json(ctx, RecordKindV1::League, lid, "prize_money", &zero);
         }
+    }
+    // 3) 年度总决赛（Champions）奖金提档（仅在当前年份尚无已完结年总容器时同步，保护历史）
+    if let Some(champ_tid) = find_champions_tournament(ctx) {
+        touched_any = true;
+        let cur_year = current_season_year(ctx);
+        let cur_year_finalized = current_season_champions_comps(ctx, cur_year.as_deref())
+            .iter()
+            .any(|&cid| {
+                ctx.record_get_json(RecordKindV1::TournamentCompetition, cid, "finalized")
+                    .map(|s| s.trim() == "true")
+                    .unwrap_or(false)
+            });
+        if !cur_year_finalized {
+            let cur = ctx
+                .record_get_json(RecordKindV1::Tournament, champ_tid, "prize_money")
+                .unwrap_or_default();
+            if !prize_json_matches(&cur, &CHAMPIONS_PRIZE_MONEY) {
+                let want = format_prize_json(&CHAMPIONS_PRIZE_MONEY);
+                rec_set_json(
+                    ctx,
+                    RecordKindV1::Tournament,
+                    champ_tid,
+                    "prize_money",
+                    &want,
+                );
+            }
+        }
+    }
+    if touched_any {
+        lock_played().prizes_zeroed = true;
     }
 }
 
@@ -673,12 +994,12 @@ pub(crate) fn zero_ab_prizes(ctx: &mut StableServerCtx<'_>) {
 /// 未确定的一方写 0，未打完的比分写 -1（都是客户端能识别的哨兵）。
 pub(crate) const PO_BOARD_KEY: &str = "kpl_po_board";
 
-/// 16 个槽位在面板/新闻里显示的轮次名（和 po_plan 的槽序一一对应）。
-pub(crate) const PO_ROUND_CN: [&str; 16] = [
+/// 15 个槽位在面板/新闻里显示的轮次名（和 po_plan 的槽序一一对应）。
+pub(crate) const PO_ROUND_CN: [&str; 15] = [
     "胜者组 R1", "败者组 R1", "胜者组 R1", "败者组 R1",
     "败者组 R2", "败者组 R2", "胜者组 R2", "9-10 名",
     "败者组 R3", "败者组 R3", "败者组 R4", "7-8 名",
-    "败者组决赛", "5-6 名", "总决赛", "3-4 名",
+    "败者组决赛", "5-6 名", "总决赛",
 ];
 
 pub(crate) fn po_day(ctx: &StableServerCtx<'_>, mid: usize) -> String {
@@ -744,18 +1065,15 @@ pub(crate) fn clear_po_board(ctx: &mut StableServerCtx<'_>) {
     }
 }
 
-/// 把完整 16 场赛程写进存档（客户端面板的数据源）。幂等：内容没变就不写。
+/// 把完整 15 场赛程写进存档（客户端面板的数据源）；若历史旧档已打完第 16 场 3-4 名赛，一并保留。
+/// 幂等：内容没变就不写。
 pub(crate) fn publish_po_board(
     ctx: &mut StableServerCtx<'_>,
     po_mids: &[usize],
     plan: &[(PoSrc, PoSrc, &'static str)],
 ) {
     let mut out = String::from("v1\n");
-    for slot in 0..16 {
-        let mid = po_mids[slot];
-        // 顺序：日期 \t 轮次 \t team1 \t team2 \t 比分1 \t 比分2
-        // 未定用空串，不能用 "0" 当哨兵：T1 的 team id 就是 0（实测 dump
-        // `#1 T1 (0)`），拿 0 当「待定」会把真队名吞掉。
+    let push_row = |out: &mut String, mid: usize, label: &str| {
         let t = |f: &str| {
             po_team(ctx, mid, f)
                 .map(|id| id.to_string())
@@ -768,19 +1086,25 @@ pub(crate) fn publish_po_board(
         out.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}\n",
             po_day(ctx, mid),
-            plan[slot].2,
+            label,
             t("team1"),
             t("team2"),
             s1,
             s2
         ));
+    };
+    for slot in 0..plan.len().min(po_mids.len()) {
+        push_row(&mut out, po_mids[slot], plan[slot].2);
+    }
+    if po_mids.len() >= 16 && is_played(ctx, po_mids[15]) {
+        push_row(&mut out, po_mids[15], "3-4名");
     }
     if ctx.save_get_string(PO_BOARD_KEY).as_deref() != Some(out.as_str()) {
         ctx.save_set_string(PO_BOARD_KEY, &out);
     }
 }
 
-/// 每个季后赛日 2 场都打完后推一条战报（8 天最多 8 条）。
+/// 每个季后赛日完赛后推一条战报（Day 0..6 每日 2 场，Day 7 总决赛 1 场，共 8 天最多 8 条）。
 /// 只在装好本版之后新打完的日子推送；旧存档里已经打完的历史日不补发。
 pub(crate) fn push_po_day_news(
     ctx: &mut StableServerCtx<'_>,
@@ -788,33 +1112,47 @@ pub(crate) fn push_po_day_news(
     po_mids: &[usize],
     plan: &[(PoSrc, PoSrc, &'static str)],
 ) {
-    // 第一次跑（基线程/老存档）时，把已经打完的日子直接标记成「已报」但**不推送**，
-    // 否则一次读档会补发 8 条历史战报。
+    let day_done = |ctx: &StableServerCtx<'_>, k: usize| -> bool {
+        if k < 7 {
+            is_played(ctx, po_mids[2 * k]) && is_played(ctx, po_mids[2 * k + 1])
+        } else {
+            is_played(ctx, po_mids[14])
+        }
+    };
     let init_key = format!("po_day_init_{}", tag);
     let baseline = ctx.save_get_string(&init_key).is_none();
     if baseline {
         for k in 0..8 {
-            if is_played(ctx, po_mids[2 * k]) && is_played(ctx, po_mids[2 * k + 1]) {
+            if day_done(ctx, k) {
                 ctx.save_set_string(&format!("po_day_{}_{}", tag, k), "old");
             }
         }
         ctx.save_set_string(&init_key, "1");
     }
     for k in 0..8 {
-        let (m1, m2) = (po_mids[2 * k], po_mids[2 * k + 1]);
-        if !is_played(ctx, m1) || !is_played(ctx, m2) {
+        if !day_done(ctx, k) {
             break; // 日期是顺序推进的，本日没打完，后面的更没打完
         }
         let key = format!("po_day_{}_{}", tag, k);
         if ctx.save_get_string(&key).is_some() {
             continue;
         }
-        let content = format!(
-            "KPL 季后赛战报（{}）：\n{}\n{}\n完整 16 场对阵与实时比分：底部栏「季后赛」按钮。",
-            po_day(ctx, m1),
-            po_line(ctx, m1, plan[2 * k].2, true),
-            po_line(ctx, m2, plan[2 * k + 1].2, true),
-        );
+        let content = if k < 7 {
+            let (m1, m2) = (po_mids[2 * k], po_mids[2 * k + 1]);
+            format!(
+                "KPL 季后赛战报（{}）：\n{}\n{}\n完整 15 场对阵与实时比分：底部栏「综合赛制」按钮。",
+                po_day(ctx, m1),
+                po_line(ctx, m1, plan[2 * k].2, true),
+                po_line(ctx, m2, plan[2 * k + 1].2, true),
+            )
+        } else {
+            let m1 = po_mids[14];
+            format!(
+                "KPL 总决赛战报（{}）：\n{}\n完整季后赛战况与荣誉榜：底部栏「综合赛制」按钮。",
+                po_day(ctx, m1),
+                po_line(ctx, m1, plan[14].2, true),
+            )
+        };
         for tid in all_real_kpl_team_ids(ctx) {
             ctx.news_push(tid, "KPL 季后赛战报", &content, "KPL");
         }
@@ -826,12 +1164,12 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
     if !UNIFIED_PLAYOFFS {
         return;
     }
-    let mut gt = std::time::Instant::now();
+    let mut gt = if PERF_LOG { Some(std::time::Instant::now()) } else { None };
     let mut gb = String::new();
-    let mut gl = |n: &str, t: &mut std::time::Instant| {
-        if PERF_LOG {
-            gb.push_str(&format!("{n}:{} ", t.elapsed().as_millis()));
-            *t = std::time::Instant::now();
+    let mut gl = |n: &str, t: &mut Option<std::time::Instant>| {
+        if let Some(ref mut ts) = t {
+            gb.push_str(&format!("{n}:{} ", ts.elapsed().as_millis()));
+            *ts = std::time::Instant::now();
         }
     };
     // 赛季末 A/B 容器会被本函数强制 finalize，之后 sab_comps（只看未 finalize
@@ -916,6 +1254,15 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
             };
             ctx.save_set_string(&sk, &join(&s));
             ctx.save_set_string(&ak, &join(&a));
+            // 同步保存 B 组第三轮名次快照（13-18 名），供 5 月挑战者杯全 18 队顺位兜底。
+            let b: Vec<usize> = standings_ranked(ctx, c.b)
+                .into_iter()
+                .map(|r| r.team)
+                .filter(|t| !fillers.contains(t))
+                .collect();
+            if !b.is_empty() {
+                ctx.save_set_string(&format!("po_b_{}", tag), &join(&b));
+            }
             (s, a)
         }
     };
@@ -924,12 +1271,12 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
     let Some(plan) = po_plan(&s_rank, &a_rank) else {
         return;
     };
-    let mut pt = std::time::Instant::now();
+    let mut pt = if PERF_LOG { Some(std::time::Instant::now()) } else { None };
     let mut pb = String::new();
-    let mut pl = |n: &str, t: &mut std::time::Instant| {
-        if PERF_LOG {
-            pb.push_str(&format!("{n}:{} ", t.elapsed().as_millis()));
-            *t = std::time::Instant::now();
+    let mut pl = |n: &str, t: &mut Option<std::time::Instant>| {
+        if let Some(ref mut ts) = t {
+            pb.push_str(&format!("{n}:{} ", ts.elapsed().as_millis()));
+            *ts = std::time::Instant::now();
         }
     };
     pl("pre", &mut pt);
@@ -939,27 +1286,35 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
         po_mids.push(a_po[k]);
     }
 
-    // 注意：引擎每个比赛容器每天只打「playoffs[round]」一场（YearSchedule 的
-    // LeaguePlayoff round 0..7），把一个容器塞 16 场只有前 8 场会被排进赛程。
-    // 所以 S/A 两个容器各保持原生 8 个槽（一共 16 场）——这是 12:06 版实测跑通
-    // 的结构。只在文本层把两个容器的季后赛都显示成「KPL 季后赛」。
-    // B 组第二轮后全淘汰：它的 8 个季后赛槽清空，不再打自己的季后赛。
-    //
-    // ⚠️ 但**淘汰赛全部打完之后必须把它补回 8 个已 End 的槽**（见下面
-    // `maybe_fill_b_playoffs` 的调用）：引擎 finalize 时按 playoffs 算 1-6 名，
-    // 空数组一个名次都算不出来 ⇒ CN/TACJ 在国际杯东区申请的 4 个名额里有 2 个
-    // 被静默跳过 ⇒ 池子 14 队 ⇒ 抽签兜底越界 panic。这里只在「季后赛还没打完」
-    // 的阶段清空，打完就交给补槽逻辑。
-    if !po_mids.iter().all(|m| is_played(ctx, *m)) {
-        set_comp_playoffs(ctx, c.b, &[]);
+    // 进入季后赛窗口：将 TACC 展示名切为 `league.kpl`（"KPL"），使原生冠军新闻、
+    // 颁奖典礼、最佳阵容与历史纪录显示「KPL 春/夏季赛」而非「KPL S组」。
+    set_playoff_display(ctx);
+
+    let all_done = playoff_all_played(ctx, &po_mids);
+
+    // 取消多余的 3-4 名排位赛（a_po[7] = po_mids[15]）：
+    // 若未开打，将其停放至 2099，并在季后赛进行期间保持 A 容器 8 槽（含停放 2099 的 a_po[7]），
+    // 防止引擎在 Day 6 看到前 7 场打完就提前 finalize A 组并颁发假 A 组冠军；
+    // Day 7 总决赛完赛后（all_done）再立即清空 A/B 组 playoffs，保证全联盟唯一 KPL 总冠军。
+    if po_mids.len() >= 16 && !is_played(ctx, po_mids[15]) {
+        let d15 = match_date(ctx, po_mids[15]);
+        if !d15.starts_with("2099") && !d15.is_empty() {
+            park_unplayed_match(ctx, po_mids[15]);
+        }
+        if !all_done && !is_finalized(ctx, c.a) {
+            set_comp_playoffs(ctx, c.a, &a_po[..8]);
+        }
     }
+
+    // B 组第二轮后全淘汰：v2.4.0 起 `TACJ` 已并入 `region 1`（`TACJ2` K甲独立守住 `region 5`），
+    // 引擎永远不再读 `TACJ.playoffs`，因此 B 组永久保持 `[]`，彻底消灭假季后赛与假冠军。
+    set_comp_playoffs(ctx, c.b, &[]);
 
     let built_key = format!("po_built_{}", tag);
     let first = ctx.save_get_string(&built_key).is_none();
-    // 完整赛程新闻单独一个键：升级到本版后当前赛季也会补推一次。
     let news_key = format!("po_full_news_{}", tag);
     let first_news = ctx.save_get_string(&news_key).is_none();
-    for i in 0..16 {
+    for i in 0..plan.len() {
         let mid = po_mids[i];
         let (x, y, _label) = plan[i];
         if is_played(ctx, mid) {
@@ -977,8 +1332,44 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
         }
     }
     pl("setmatch", &mut pt);
-    // 完整 16 场赛程落盘（客户端「季后赛」面板的数据源）+ 每日战报新闻。
-    // 放在对阵改写之后：上一轮刚打完时，下一轮的 WinnerOf/LoserOf 已经解析成真队。
+
+    // Day 7 总决赛前原生发奖武装：
+    // 前 14 场已全部完赛（3–10 名均已落定）、总决赛 `po_mids[14]` 尚未开打时：
+    //   1. 按引擎模板重排 `S.playoffs`（`slot7` 保持总决赛不变，5/6 用败者组 R3 两场）；
+    //   2. 备份 `S.standings` 到 `po_s_standings_bak_{tag}`，临时写入 10 队递减胜场，
+    //      使引擎在总决赛结束瞬间原生给 1–10 名发奖并写入 `FinanceReport.incomes`；
+    //   3. 标记 `native_prize_armed_{tag}="1"`，防 `pay_prizes` 重复加钱。
+    if ENCODE_S_RANKING && !all_done && !is_played(ctx, po_mids[14]) {
+        if let Some(top10) = pre_final_top10(ctx, &po_mids) {
+            let seeded = comp_is_seeded_de(ctx, c.s);
+            let want = encode_s_playoffs_order(&po_mids, seeded);
+            set_comp_playoffs(ctx, c.s, &want);
+
+            let bak_key = format!("po_s_standings_bak_{}", tag);
+            let armed_key = format!("native_prize_armed_{}", tag);
+            if ctx.save_get_string(&bak_key).is_none() {
+                if let Some(raw_st) =
+                    ctx.record_get_json(RecordKindV1::LeagueCompetition, c.s, "standings")
+                {
+                    ctx.save_set_string(&bak_key, &raw_st);
+                }
+            }
+            if ctx.save_get_string(&bak_key).is_some() {
+                let tmp_st = build_temp_s_standings_json(&top10);
+                let cur_st = ctx
+                    .record_get_json(RecordKindV1::LeagueCompetition, c.s, "standings")
+                    .unwrap_or_default();
+                if cur_st.trim() != tmp_st {
+                    rec_set_json(ctx, RecordKindV1::LeagueCompetition, c.s, "standings", &tmp_st);
+                }
+                if ctx.save_get_string(&armed_key).is_none() {
+                    ctx.save_set_string(&armed_key, "1");
+                }
+            }
+        }
+    }
+
+    // 完整 15 场赛程落盘（客户端「季后赛」面板的数据源）+ 每日战报新闻。
     publish_po_board(ctx, &po_mids, &plan);
     pl("board", &mut pt);
     push_po_day_news(ctx, tag, &po_mids, &plan);
@@ -990,17 +1381,23 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
         }
     }
 
-    // 16 场全部结束后 A/B 容器已经没有季后赛了，强制 finalize，
-    // 否则赛季可能卡在「联赛未结束」不往下走。
-    if po_mids.iter().all(|m| is_played(ctx, *m)) {
-        // ⚠️ B 组的季后赛槽必须先补满再 finalize：引擎 finalize 时按 playoffs
-        // 算 1-6 名，空数组就一个名次都算不出来，CN/TACJ 赛区在国际杯种子分配里
-        // 会少供 2 队（东区申请 4 个），抽签池变成 14 队 → 兜底分配越界 panic。
-        // `maybe_fill_b_playoffs` 依赖 `sab_comps`（只看**未 finalize** 的容器），
-        // 一旦这里先把 B 标成 finalized，它就再也补不上了 —— 所以必须在
-        // 打上 finalized 之前补。（0.6.5 上这个顺序问题比种子表偏移更致命：
-        // 它完全不依赖内存扫描。）
-        maybe_fill_b_playoffs(ctx);
+    // 15 场全部结束后：恢复 S.standings（保留 S6 真实战绩 + A1–A4 替挂名队入后 4 席，
+    // 确保 A 组队夺冠也能 100% 拿奖杯并触发赞助商奖金）、清空 A/B 组 playoffs 再 finalize、
+    // 编码 S、推新闻与结算公告。
+    if all_done {
+        let bak_key = format!("po_s_standings_bak_{}", tag);
+        let restored_key = format!("po_s_standings_restored_{}", tag);
+        if ctx.save_get_string(&restored_key).is_none() {
+            if let Some(bak) = ctx.save_get_string(&bak_key) {
+                let merged =
+                    restore_s_standings_with_a_playoff_teams(&bak, &a_rank[..4], &fillers);
+                rec_set_json(ctx, RecordKindV1::LeagueCompetition, c.s, "standings", &merged);
+                ctx.save_set_string(&restored_key, "1");
+                ctx.save_remove_key(&bak_key);
+            }
+        }
+        set_comp_playoffs(ctx, c.a, &[]);
+        set_comp_playoffs(ctx, c.b, &[]);
         for cid in [c.a, c.b] {
             let fin = ctx
                 .record_get_json(RecordKindV1::LeagueCompetition, cid, "finalized")
@@ -1009,26 +1406,11 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
                 rec_set_json(ctx, RecordKindV1::LeagueCompetition, cid, "finalized", "true");
             }
         }
-        // 名次编码：引擎每个容器按 6 队双败模板算名次，我们的槽序从 5 名
-        // 开始对不上。16 场都 End 后把 S 容器的 8 个槽重排成引擎模板
-        // 的语义顺序（全部是已打完的真实比赛，比分不动）：
-        //   slot0/1/4 = #190/#191/#192（不影响名次）
-        //   slot2 = #189（负者狼队，rank5）
-        //   slot3 = #188（负者EDG.M，rank6）
-        //   slot5 = #193（负者JDG，rank4）
-        //   slot6 = #194（负者TTG，rank3）
-        //   slot7 = #195（RW胜AG，rank1/2）
-        // 引擎实际读法：1=slot7胜者、2=slot7负者、3=slot6负者、
-        // 4=slot5负者、5/6=slot2/slot3负者按积分排序。
         if ENCODE_S_RANKING {
-            let want = [
-                po_mids[4], po_mids[6], po_mids[2], po_mids[0],
-                po_mids[8], po_mids[10], po_mids[12], po_mids[14],
-            ];
+            let seeded = comp_is_seeded_de(ctx, c.s);
+            let want = encode_s_playoffs_order(&po_mids, seeded);
             set_comp_playoffs(ctx, c.s, &want);
         }
-        // 最终名次新闻：全部 16 场已 End，按真实结果取 1-10 名。
-        // 顺序 = 总决赛(1/2)、3-4名赛、5-6名赛、7-8名赛、9-10名赛。
         if PUSH_RANK_NEWS {
             let news_key = format!("rank_news_{}", tag);
             if ctx.save_get_string(&news_key).is_none() {
@@ -1039,7 +1421,7 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
                         .map(|(i, &t)| format!("{}. {}\n", i + 1, team_name(ctx, t)))
                         .collect::<String>();
                     let content = format!(
-                        "KPL 统一季后赛最终名次：\n{}1-6 名由双败季后赛决定，7-10 名由排位赛决定。\n以上为 KPL 官方最终名次。",
+                        "KPL 统一季后赛最终名次：\n{}1–4 名由双败季后赛决定，5–10 名由排位赛决定。\n以上为 KPL 官方最终名次。",
                         lines
                     );
                     let recipients = all_real_kpl_team_ids(ctx);
@@ -1050,8 +1432,6 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
                 }
             }
         }
-        // 奖金：引擎的 `prize_money` 只有 5 档，发不到 6-10 名；这里按官方名次
-        // 直接给球队资金，并推一条明细新闻（否则玩家完全不知道发了没有）。
         if PAY_PRIZES {
             pay_prizes(ctx, &po_mids, tag);
         }
@@ -1060,17 +1440,15 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
     if first {
         ctx.save_set_string(&built_key, "1");
     }
-    if first_news && !(po_mids.iter().all(|m| is_played(ctx, *m))) {
+    if first_news && !all_done {
         ctx.save_set_string(&news_key, "1");
-        // 完整 16 场对阵（全部轮次 + 日期），不是摘要。第一轮对阵已知，
-        // 后续轮次写「胜者/负者」，打完由每日战报补齐。
         let mut bracket = String::new();
-        for slot in 0..16 {
+        for slot in 0..plan.len() {
             bracket.push_str(&po_line(ctx, po_mids[slot], PO_ROUND_CN[slot], false));
             bracket.push('\n');
         }
         let content = format!(
-            "KPL 统一季后赛完整赛程（16 场，全部 BO7，S/A 合流，A5/A6 淘汰）：\n\
+            "KPL 统一季后赛完整赛程（15 场，全部 BO7，S/A 合流，A5/A6 淘汰）：\n\
              胜者组：S1 {}、S2 {}、S3 {}、S4 {}\n\
              败者组：S5 {}、S6 {}、A1 {}、A2 {}、A3 {}、A4 {}\n\
              \n{}",
@@ -1097,7 +1475,7 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
                 "[po#{n}] entry[{}] mid[{}] tail:{}",
                 gb.trim(),
                 pb.trim(),
-                pt.elapsed().as_millis()
+                pt.map_or(0, |ts| ts.elapsed().as_millis())
             ));
         }
     }

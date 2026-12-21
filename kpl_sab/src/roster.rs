@@ -942,7 +942,17 @@ pub(crate) fn set_bo(ctx: &mut StableServerCtx<'_>) {
 ///   2. 被 `maybe_discard_extra_champions` 送去 `2099` 孤儿区的废弃场次不动；
 ///   3. 已打完（`is_played`）或已开局（`replays` 非空）的比赛绝不中途改局数。
 pub(crate) fn set_champions_bo(ctx: &mut StableServerCtx<'_>) {
-    for cid in champions_comps(ctx) {
+    let tc_ids = tour_comp_ids(ctx);
+    let tc_done = lock_played()
+        .champ_bo_tc_done
+        .as_ref()
+        .map_or(false, |d| *d == tc_ids);
+    if tc_done {
+        return;
+    }
+    let comps = champions_comps(ctx);
+    let mut all_settled = true;
+    for cid in comps {
         let fin = ctx
             .record_get_json(RecordKindV1::TournamentCompetition, cid, "finalized")
             .as_deref()
@@ -962,6 +972,10 @@ pub(crate) fn set_champions_bo(ctx: &mut StableServerCtx<'_>) {
             )
             .map(|j| parse_ids(&j))
             .unwrap_or_default();
+        if gms.is_empty() || tms.is_empty() {
+            // 尚未抽签填满小组/淘汰赛槽位：不能整批锁定，等抽签后继续设置。
+            all_settled = false;
+        }
         let sig = (cid, gms.len(), tms.len());
         let already = lock_played().champ_bo_done.contains(&sig);
         if already {
@@ -976,6 +990,9 @@ pub(crate) fn set_champions_bo(ctx: &mut StableServerCtx<'_>) {
             }
         }
         lock_played().champ_bo_done.insert(sig);
+    }
+    if all_settled {
+        lock_played().champ_bo_tc_done = Some(tc_ids);
     }
 }
 

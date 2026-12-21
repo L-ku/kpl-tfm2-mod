@@ -6,6 +6,54 @@
 //! names (avoids duplicates / wrong-team assignments).
 //!
 //!
+//! 2.4.0 (2026-12-21): KPL 三组大一统、唯一总冠军、新闻/语言/训练赛互通与第一轮面板适配：
+//!   - KPL 三组大一统（`unify_cn_region`）：`TACC`/`TACC2`/`TACJ`（S/A/B）全员并入 `region_id = 1`
+//!     （「中国」），`TACJ2`（K甲）独立守住 `region_id = 5, division = 0`（「K甲」），365 天零崩溃；
+//!     球探、单排国服、排名页、青训与转会流言 S/A/B 全面合体，客户端 `rank.ui` 自动叠加分组徽标；
+//!   - 彻底废除 `maybe_fill_b_playoffs`，B 组永久 `playoffs = []`，A 组季后赛期保持 8 槽、Day 7 后
+//!     清空 `playoffs = []`，确保全联盟唯一 KPL 总冠军；Day 7 恢复 `S.standings` 时将 A1–A4 替入后 4 席，
+//!     修复 A 组夺冠吞奖杯与赞助商目标奖金，并同步修复 `publish_sab_board` S6 防重与旧档历史假奖清洗；
+//!   - 全服 CN 语言双向镜像（`"1"` ↔ `"5"` 取 `max`，外援不白送）、旧档 B 组单排分合服继承、方案 A
+//!     跨组公开新闻桥接 + 补齐 3 处全 18 队广播、挂名队训练赛邀约自动改写为跨组真实 KPL 战队；
+//!   - 综合赛制面板常规赛第一轮动态切为「常规赛分组 / 一组·二组·三组」与 1–2 S / 3–4 A / 5–6 B 配色。
+//!
+//! 2.3.0 (2026-12-20): KPL 奖金财务直入收支明细 + 15 场季后赛 + 全套 KPL 荣誉体系与颁奖盛典动画：
+//!   - 取消多余 3-4 名排位赛改为标准 15 场 BO7 季后赛（败决负者第 3、败四负者第 4，向下兼容旧档 16 场）；
+//!     总决赛前按真实前 10 名武装原生 `TACC` 10 档阶梯奖金表（`[10,5,3.5,2.5,2,1.5,1.2,1,0.8,0.6]` 亿），
+//!     奖金 100% 自动记入俱乐部财务收支明细（`FinanceReport.incomes`），总决赛后立即恢复 S 组积分表，
+//!     并同步提档年度总决赛奖金为 `[35,18,9,5,2.5]` 亿且修复旧版低余额俱乐部的奖金倍率 bug；
+//!   - 常规赛全 18 队（S+A+B 三轮含 4 场 BO7 卡位赛）数据合并写回 `S.statistics` 并按组别实力加权
+//!     （S×1.15 / A×1.00 / B×0.85），重做 KPL 最佳阵容（一/二/三阵 15 人，写回原生 `all_pro` 与
+//!     选手 `career_awards`）、新增「五大分路王」（对抗/打野/中路/发育/游走 + 招牌英雄）、常规赛 MVP、
+//!     季后赛全 15 场 MVP、总决赛 FMVP（含招牌英雄）、最佳新秀、突破战队与最佳主教练、国际杯 FMVP
+//!     及年终「KPL 年度荣耀盛典」（年度最佳选手 / 年度最佳阵容 / 年度最佳俱乐部 / 年度最佳新秀），
+//!     支持老档读档自动静默回填历史战绩；
+//!   - 客户端 Home「综合赛制」新增第 5 页签「荣誉殿堂」（历届荣誉墙 + 分路王/最佳阵双视图），
+//!     并新增全屏交互式「KPL 颁奖盛典」动画（复用原版舞台、幕布、主持人、图标与 BGM/SFX，
+//!     叠加聚光灯、揭晓流光、金色彩带雨与三重礼花，支持一键重播与无侵入式邀请函）。
+//!
+//! 2.2.6 (2026-12-20): 修复 0.8.0 年总榜仅 12 队、春季杯赛席位错乱与跨年杯赛崩塌：
+//!   - `engine6_ranking` 与 `masters_ranking` 全面兼容 0.8.0 种子双败（5/6 名在 `slot0/1`）、
+//!     0.6.5 旧双败与单败淘汰制，彻底修复 0.8.0 新档海外四大主赛区返回 `None` 导致年总榜只剩 CN 12 队的问题；
+//!   - 修复春季赛后大师赛与 5 月挑战者杯席位错乱：`cn_spring_rank_before` 补齐 1-18 名（含 `po_b_{tag}` B 组顺位），
+//!     彻底解决东区挑战者杯 10+ CN 席位恒触发 `Mismatch` 的缺陷；`maybe_swap_cup_fillers` 改为 `Masters`
+//!     优先于 `Challengers` 且按 ±60 天同窗独立去重，消除「挑战者杯反踢大师赛冠军」与第二年跨年踢强队；
+//!     并在 `after_management_tick` 补接杯赛修队、取消空容器误锁死，抽签落地当刻即生效；
+//!   - 修复跨年多赛季致命缺陷：`annual_table`/`find_comp`/`find_masters_comp`/`current_qual_tag`/
+//!     `drop_duplicate_qual`/`retime_schedule` 与 `current_season_champions_comps` 全部按当前赛季年份隔离，
+//!     杜绝第二年误把去年夏季/大师赛算入今年积分、误把今年年总容器判作多余容器扔进 2099，并适配 0.8.0 瑞士轮改期。
+//! 2.2.5 (2026-12-19): 年总擂台赛零背靠背与全链路性能优化：
+//!   - 年总擂台资格赛（6×6 跨组 36 场）改为 4 个对称 3×3 块并在 `SeasonTail` 分配 13 天
+//!     （Day 6 中段休赛日，`TAIL_QUAL_DAYS = 13`、`TAIL_GAP_AFTER_DRAW = 10`），大师组与
+//!     精英组全部 12 队均零背靠背（间隔 ≥ 2 天），同时保持年总小组赛 12-09 开打、12-31 收官不变；
+//!     同步升级 `QUAL_SCHED_VER = "3"`，未开打老档自动重排；
+//!   - 服务端热路径优化：将 `kpl_pack_signal` / `league_by_name` / `league_region` / `prizes_zeroed` /
+//!     `masters_tids` / `masters_done` / `autumn_checked` / `discard_champ_done` / `champ_bo_tc_done`
+//!     提升至跨 tick 缓存；`league_comp_ids` / `tour_comp_ids` / `champions_comps` / `existing_qual_tags`
+//!     按 tick 复用；`MatchFinished` 保留单调完赛集并合并同批事件；`save_diag_if_changed` 消除
+//!     `before_management_tick` 诊断键每 tick 重复写盘；关闭 `PERF_LOG` 时消除无谓 `Instant`/字符串分配；
+//!   - 客户端 60 FPS UI 优化：面板关闭时直接跳过 85+ 次/帧子树巡检，打开时节流全量节点绑定巡检、
+//!     仅在切页/打开/子树变化时调用 `po_apply_page`，且 `po_redraw` 仅按数据源签名增量重绘当前页签。
 //! 2.2.4 (2026-12-19): 工程稳固与同进程切档修复：
 //!   - 修复同进程返回主菜单切换另一份存档或开新档时 `START_DONE` 跳过整套初始化、`CURSOR`
 //!     事件游标与跨档缓存/`DRAFT_OBS`/客户端面板残留的问题；
@@ -74,30 +122,38 @@ pub(crate) use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 mod annual;
 mod ban5;
 mod cache;
+mod client_gala;
+mod client_honors;
 mod client_rot;
 mod client_ui;
 mod cups;
 mod diag;
+mod honors;
 mod match_ops;
 mod playoffs;
 mod roster;
 mod rotation;
 mod sab;
 mod seat;
+mod unify;
 
 pub(crate) use annual::*;
 pub(crate) use ban5::*;
 pub(crate) use cache::*;
+pub(crate) use client_gala::*;
+pub(crate) use client_honors::*;
 pub(crate) use client_rot::*;
 pub(crate) use client_ui::*;
 pub(crate) use cups::*;
 pub(crate) use diag::*;
+pub(crate) use honors::*;
 pub(crate) use match_ops::*;
 pub(crate) use playoffs::*;
 pub(crate) use roster::*;
 pub(crate) use rotation::*;
 pub(crate) use sab::*;
 pub(crate) use seat::*;
+pub(crate) use unify::*;
 
 #[cfg(test)]
 mod tests;
@@ -174,10 +230,14 @@ impl StableServerExtension for KplNaming {
         // 挂名队不许买人（开档时先清一次，之后每个 tick 复查）。
         block_filler_transfers(ctx);
         lap("block_transfers", &mut t);
-        // S/A/B 同级（A 组不再是「二级联赛」），赶在任何升降级判定之前。
+        // S/A/B 同级 + KPL 三组大一统（`TACJ` 并入 `region 1`，`TACJ2` 独立守 `region 5, div 0`）。
+        unify_cn_region(ctx);
         enforce_same_tier(ctx);
-        lap("same_tier", &mut t);
+        sync_cn_languages(ctx);
+        sync_cn_soloranks(ctx);
+        lap("same_tier+unify", &mut t);
         zero_ab_prizes(ctx);
+        guard_kpl_all_pro(ctx);
         lap("zero_prizes", &mut t);
         // 数据包自检：只装本 mod 时所有认队名的逻辑都会静默跳过，这里推一次
         // 新闻说明原因（排在任何「认队名」的步骤之前，越早越好）。
@@ -231,6 +291,11 @@ impl StableServerExtension for KplNaming {
         lap("final16+autumn", &mut t);
         maybe_repair_moves(ctx);
         maybe_restore_fillers(ctx);
+        cleanup_historical_fake_ab_awards(ctx);
+        backfill_historical_honors_on_load(ctx);
+        maybe_run_kpl_honors(ctx);
+        sync_kpl_cross_group_news(ctx);
+        rewrite_kpl_practice_requests(ctx);
         lap("repair+restore", &mut t);
         // 诊断：把「这次到底选中了哪三个容器、每个容器打了几场」写进存档键
         // `kpl_diag_season`。只在进服/读档时写一次，不进每 tick 路径。
@@ -262,13 +327,19 @@ impl StableServerExtension for KplNaming {
         // 推档慢的计时诊断：一段一段量，写日志文件（不用存档就能看）。
         // 只在 PERF_LOG 打开、且每 60 个 tick 打一条，避免日志本身拖慢。
         let mut perf = String::new();
-        let mut t = std::time::Instant::now();
-        let mut lap = |name: &str, t: &mut std::time::Instant| {
-            perf.push_str(&format!("{}={} ", name, t.elapsed().as_millis()));
-            *t = std::time::Instant::now();
+        let mut t = if PERF_LOG {
+            Some(std::time::Instant::now())
+        } else {
+            None
         };
-        // S/A/B 同级：每个 tick 都确认 A 组还是 div0（引擎若在赛季末 rebuild
-        // 联赛时写回 div1，这里马上改回去，避免下一次升降级判定读到旧值）。
+        let mut lap = |name: &str, t: &mut Option<std::time::Instant>| {
+            if let Some(ref mut ts) = t {
+                perf.push_str(&format!("{}={} ", name, ts.elapsed().as_millis()));
+                *ts = std::time::Instant::now();
+            }
+        };
+        // S/A/B 同级 + 三组大一统守护（O(1) 跨 tick 短路，绝不扫选手表）。
+        unify_cn_region(ctx);
         enforce_same_tier(ctx);
         lap("tier", &mut t);
         // 挂名队不许买人：转会预算清零，防止它们抢真 KPL 队的选手。
@@ -280,13 +351,10 @@ impl StableServerExtension for KplNaming {
         lap("restore_fillers", &mut t);
         maybe_playoffs(ctx);
         lap("playoffs", &mut t);
-        // A/B 组奖金表清零（只留 S 组一张表），放在抽签/发奖之前。
+        // A/B 组奖金表清零、S 组 10 档阶梯表与年总提档同步，并守护 A/B/S 的 all_pro 占位。
         zero_ab_prizes(ctx);
+        guard_kpl_all_pro(ctx);
         lap("zero_prizes", &mut t);
-        // maybe_playoffs 每次都会把 B 的季后赛清空，补槽必须排在它后面。
-        maybe_fill_b_playoffs(ctx);
-        // B 组 finalized 之后 1-6 名取不到队，国际杯要抽 B 组的话种子池会凑不满。
-        lap("fill_b", &mut t);
         // 抽签在 tick 里完成；下一次 tick 开始时就能把挂名队换成真队。
         maybe_swap_cup_fillers(ctx);
         lap("swap_fillers", &mut t);
@@ -337,14 +405,28 @@ impl StableServerExtension for KplNaming {
                     | Some(ManagementEventKindV1::SeasonRollover)
             )
         });
+        // `PlayedCache.done` 只存单调的已完赛 `true`，不在 `MatchFinished` 时整表清空
+        // （换季会走 `played_cache_full_reset`，单场回退走 `cache_invalidate`），
+        // 避免每个比赛日打完一场后重扫 135+ 场常规赛 FFI；只清 `final16_wait_sig` 让
+        // 资格赛定稿后能立刻触发年总 16 强写入。
         if cup_may_have_moved {
-            played_cache_reset();
+            lock_played().final16_wait_sig = None;
         }
         cache_clear();
+        let mut pending_match_finished = false;
         for ev in events {
             nc = ev.seq;
             match &ev.kind {
                 Some(ManagementEventKindV1::SeasonRollover) => {
+                    if pending_match_finished {
+                        maybe_reset_rounds(ctx);
+                        maybe_regroup(ctx);
+                        maybe_cards(ctx);
+                        maybe_playoffs(ctx);
+                        maybe_restore_fillers(ctx);
+                        maybe_seat_tournament(ctx);
+                        pending_match_finished = false;
+                    }
                     // 新赛季会整批重建 Team / League 记录：挂名队 id 和 division
                     // 都可能变，这两项跨 tick 缓存必须整份作废。
                     played_cache_full_reset();
@@ -358,9 +440,13 @@ impl StableServerExtension for KplNaming {
                     set_bo(ctx);
                     // 新赛季赞助/预算会重算，挂名队又要清一次。
                     block_filler_transfers(ctx);
-                    // 新赛季联赛记录重建后立刻恢复 S/A/B 同级。
+                    // 新赛季联赛记录重建后立刻恢复 KPL 三组大一统与 S/A/B 同级，并同步 CN 语言与单排。
+                    unify_cn_region(ctx);
                     enforce_same_tier(ctx);
+                    sync_cn_languages(ctx);
+                    sync_cn_soloranks(ctx);
                     zero_ab_prizes(ctx);
+                    guard_kpl_all_pro(ctx);
                     // 每档联赛刚建好（含 6/22 夏季赛 = 转会期开始）：抽签 + push。
                     // 先自检数据包——缺包时抽签必然跳过，让玩家知道是为什么。
                     check_data_pack(ctx);
@@ -380,16 +466,8 @@ impl StableServerExtension for KplNaming {
                     maybe_playoffs(ctx);
                     maybe_repair_moves(ctx);
                 }
-                Some(ManagementEventKindV1::MatchFinished) => {
-                    maybe_reset_rounds(ctx);
-                    maybe_regroup(ctx);
-                    maybe_cards(ctx);
-                    maybe_playoffs(ctx);
-                    maybe_restore_fillers(ctx);
-                    // 席位赛：布置/结算都只由 `MatchFinished` 事件推进（每批事件一次，
-                    // 幂等键挡重复），不放进每 tick 路径 —— 它要扫 45×3+K甲 的 is_played。
-                    maybe_seat_tournament(ctx);
-                }
+                // 同一 tick 里多场比赛完结时合并为批尾执行一次，避免连续重复跑 6 个扫描。
+                Some(ManagementEventKindV1::MatchFinished) => pending_match_finished = true,
                 // 转会完成后可能有新选手进入 CN 赛区，补一次中文名/查重。
                 // 全量扫描很贵，而转会期里这个事件是成批来的：只记一笔，
                 // 等整批事件处理完再扫一次（见下面 need_rename）。
@@ -397,9 +475,20 @@ impl StableServerExtension for KplNaming {
                 _ => {}
             }
         }
+        if pending_match_finished {
+            maybe_reset_rounds(ctx);
+            maybe_regroup(ctx);
+            maybe_cards(ctx);
+            maybe_playoffs(ctx);
+            maybe_restore_fillers(ctx);
+            // 席位赛：布置/结算都只由 `MatchFinished` 事件推进（每批事件一次，
+            // 幂等键挡重复），不放进每 tick 路径 —— 它要扫 45×3+K甲 的 is_played。
+            maybe_seat_tournament(ctx);
+        }
         if need_rename {
             lock_played().team_snaps = None;
             rename_cn_all(ctx);
+            sync_cn_languages(ctx);
             sync_annual_rotation_if_needed(ctx, true);
         }
         // 诊断：杯赛（大师赛/挑战者杯）状态变化时重写桌面文件。
@@ -429,7 +518,17 @@ impl StableServerExtension for KplNaming {
             // 「`publish_qual_board` 排在 `maybe_qualification` 之前」同型。
             publish_breaker_board(ctx);
             sync_annual_rotation_if_needed(ctx, false);
+            maybe_run_kpl_honors(ctx);
         }
+        // 抽签事件（DrawingTournamentGroup）发生在本 tick 内，不会触发 MatchFinished；
+        // 批尾顺手按「洗挂名 → 修正大师赛 CN 席位 → 修正挑战者杯」跑一次（无新容器/已锁定时 O(1) 短路），
+        // 确保抽签落地的同一刻杯赛名单就已经是官方季后赛名次。
+        maybe_swap_cup_fillers(ctx);
+        maybe_fix_masters_cn(ctx);
+        maybe_write_challengers(ctx);
+        // 跨组训练赛改写（挂名队 → 跨组真队）+ 方案 A 公开新闻桥接（仅对 CN 玩家轻量跑）。
+        rewrite_kpl_practice_requests(ctx);
+        sync_kpl_cross_group_news(ctx);
         CURSOR.store(nc, Ordering::SeqCst);
     }
 
@@ -442,6 +541,12 @@ impl StableServerExtension for KplNaming {
         ctx: &mut StableServerCtx<'_>,
         cmd: &StableCommand<'_>,
     ) -> CommandResultV1 {
+        if cmd.command == "kpl.gala.seen" {
+            if let Ok(eid) = std::str::from_utf8(cmd.payload) {
+                mark_gala_seen(ctx, eid);
+            }
+            return CommandResultV1::Handled;
+        }
         if cmd.command == "kpl.ban5.toggle" {
             let next_off = ctx.save_get_string(BAN5_MODE_KEY).as_deref() != Some("off");
             let mode_val = if next_off { "off" } else { "split5" };
@@ -542,11 +647,11 @@ impl StableServerExtension for KplNaming {
 }
 
 fn init(host: &StableHost) -> StableMod {
-    host.log(LogLevel::Info, "[kpl_sab] naming + 5ban + master-rotation v2.2.4 loaded");
+    host.log(LogLevel::Info, "[kpl_sab] naming + 5ban + master-rotation + honors-gala + cn-unify v2.4.0 loaded");
     let mut decl = StableMod::new("kpl_sab");
     decl.set_server_extension(KplNaming);
     decl.add_draft_score_hook(RotDraftObserver);
-    // 客户端面板与比赛交互：综合赛制四页签 + 5Ban 建档预选 + 年总 7 人大名单/大师轮换拦截与转播动画。
+    // 客户端面板与比赛交互：综合赛制五页签（含荣誉殿堂）+ 颁奖盛典全屏动画 + 5Ban + 年总大名单与轮换。
     decl.set_extension(PoExt {
         busy: Arc::new(AtomicBool::new(false)),
         st: Arc::new(Mutex::new(PoState {
@@ -579,6 +684,11 @@ fn init(host: &StableHost) -> StableMod {
             rot_btn_aids: Vec::new(),
             rot_pending: 0,
             rot_msg: String::new(),
+            hon_hist_rows: 0,
+            hon_mode: 0,
+            hon_sel_id: String::new(),
+            hon_hist_ids: Vec::new(),
+            gala: GalaRuntime::default(),
             lineup_last_match: None,
             lineup_prev_rem: None,
             lineup_pulse: None,
@@ -589,6 +699,10 @@ fn init(host: &StableHost) -> StableMod {
             bcast_dot_sfx: false,
             client_rosters: HashMap::new(),
             client_rosters_season: 0,
+            applied_page: None,
+            page_sigs: Default::default(),
+            header_po_sig: String::new(),
+            rank_badge_text: String::new(),
         })),
     });
     decl

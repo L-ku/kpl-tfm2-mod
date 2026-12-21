@@ -59,6 +59,14 @@ pub(crate) struct TickCache {
     pub(crate) league_region: HashMap<usize, Option<i64>>,
     /// `player_team_id(0)` 且属于 CN 联赛时的 team id（`seat_of` 用）。
     pub(crate) player_team: Option<Option<usize>>,
+    /// 当 tick 缓存的 `record_ids(LeagueCompetition)`，避免单 tick 内重复 FFI 拉全表。
+    pub(crate) league_comp_ids: Option<Vec<usize>>,
+    /// 当 tick 缓存的 `record_ids(TournamentCompetition)`，供各杯赛守卫共用。
+    pub(crate) tour_comp_ids: Option<Vec<usize>>,
+    /// 当 tick 缓存的 `champions_comps`，供年总 5 个函数复用。
+    pub(crate) champions_comps: Option<Vec<usize>>,
+    /// 当 tick 缓存的 `existing_qual_tags`（避免单 tick 多次全扫 `save_keys()`）。
+    pub(crate) existing_qual_tags: Option<Vec<usize>>,
 }
 
 pub(crate) fn cache_clear() {
@@ -156,6 +164,32 @@ pub(crate) struct PlayedCache {
     pub(crate) rot_idle_cleaned: bool,
     /// 年总活跃期上一次同步时的 `(season_id, cid, played_matches)` 指纹。
     pub(crate) rot_synced_sig: Option<(usize, Option<usize>, usize)>,
+    /// 跨 tick 缓存：存档是否装有 `kpl_real` 数据包（仅在换季/读档/联赛变更时作废）。
+    pub(crate) kpl_pack_signal: Option<bool>,
+    /// 跨 tick 缓存：联赛名 → League id（单季内恒定，换季/联赛写入时作废）。
+    pub(crate) league_by_name: HashMap<String, Option<usize>>,
+    /// 跨 tick 缓存：League id → region_id（单季内恒定，换季/联赛写入时作废）。
+    pub(crate) league_region: HashMap<usize, Option<i64>>,
+    /// `zero_ab_prizes` 是否已清零（仅在换季/读档时复位，免去每 tick 重复读联赛奖金表）。
+    pub(crate) prizes_zeroed: bool,
+    /// `Masters` 对应的 Tournament id 列表缓存（局内不变）。
+    pub(crate) masters_tids: Option<Vec<usize>>,
+    /// `maybe_fix_masters_cn` 跨 tick 短路：全部大师赛容器均已落锁时的 `tc_ids` 指纹。
+    pub(crate) masters_done: Option<Vec<usize>>,
+    /// `maybe_fix_autumn_cups` 跨 tick 短路：本季已处理或当前 `tc_ids` 尚无秋季容器时的 `(tag, tc_ids)` 指纹。
+    pub(crate) autumn_checked: Option<(usize, Vec<usize>)>,
+    /// `maybe_discard_extra_champions` 跨 tick 短路：多容器清理完成时的 `tc_ids` 指纹。
+    pub(crate) discard_champ_done: Option<Vec<usize>>,
+    /// `set_champions_bo` 跨 tick 短路：全部年总容器均已设置或已 finalize 时的 `tc_ids` 指纹。
+    pub(crate) champ_bo_tc_done: Option<Vec<usize>>,
+    /// `maybe_write_final16` 跨 tick 短路：等待资格赛/容器期间的 `(tag, tc_ids)` 指纹（比赛完结/换季即清）。
+    pub(crate) final16_wait_sig: Option<(usize, Vec<usize>)>,
+    /// 诊断存档键最近一次写入值的内存去重表，避免每 tick 无意义 `save_set_string` 标脏存档。
+    pub(crate) last_diag: HashMap<String, String>,
+    /// `guard_kpl_all_pro` 跨 tick 短路指纹：`(s_cid, a_cid, b_cid, stats_merged)`。
+    pub(crate) all_pro_guarded_sig: Option<(usize, usize, usize, bool)>,
+    /// `unify_cn_region` 跨 tick 短路标记（`TACJ` 已并入 `region 1`、`TACJ2` 保持 `region 5, div 0`）。
+    pub(crate) cn_region_unified: bool,
 }
 
 #[derive(Clone, Default)]
@@ -212,11 +246,8 @@ pub(crate) fn league_team_table(
 /// 64 帧内撞上 id 复用的概率远低于「推档被拖慢」的代价。
 pub(crate) const PLAYED_CACHE_MAX_TICKS: u32 = 64;
 
-/// 清「哪些场打完了」的缓存。
-///
-/// ⚠️ **只清 `done`，不动 `filler_ids` / `tier_enforced`**。
-/// 前者每场 MatchFinished 都会调（推档一天打好几场），后者要的是
-/// 「整个赛季稳定」—— 一起清就等于没缓存（实测每帧 237ms + 66ms）。
+/// 清「哪些场打完了」的缓存（供单测验证 `done` 独立重置行为）。
+#[cfg(test)]
 pub(crate) fn played_cache_reset() {
     let mut c = lock_played();
     c.done.clear();
@@ -283,7 +314,56 @@ pub(crate) fn cache_invalidate(kind: RecordKindV1, id: usize) {
     // 与 `is_played`（先 played 再 tick）形成相反的加锁顺序而互锁。
     if is_match {
         lock_played().done.remove(&id);
+    } else if kind == RecordKindV1::League {
+        let mut p = lock_played();
+        p.league_by_name.clear();
+        p.league_region.clear();
+        p.kpl_pack_signal = None;
+        p.prizes_zeroed = false;
+        p.cn_region_unified = false;
+    } else if kind == RecordKindV1::Tournament {
+        lock_played().prizes_zeroed = false;
+    } else if kind == RecordKindV1::Team {
+        lock_played().kpl_pack_signal = None;
     }
+}
+
+/// 当 tick 缓存的 `LeagueCompetition` id 列表（单 tick 内复用，避免重复 FFI）。
+pub(crate) fn league_comp_ids(ctx: &StableServerCtx<'_>) -> Vec<usize> {
+    if let Some(v) = lock_tick().league_comp_ids.clone() {
+        return v;
+    }
+    let v = ctx.record_ids(RecordKindV1::LeagueCompetition);
+    lock_tick().league_comp_ids = Some(v.clone());
+    v
+}
+
+/// 当 tick 缓存的 `TournamentCompetition` id 列表（单 tick 内多个杯赛函数共用）。
+pub(crate) fn tour_comp_ids(ctx: &StableServerCtx<'_>) -> Vec<usize> {
+    if let Some(v) = lock_tick().tour_comp_ids.clone() {
+        return v;
+    }
+    let v = ctx.record_ids(RecordKindV1::TournamentCompetition);
+    lock_tick().tour_comp_ids = Some(v.clone());
+    v
+}
+
+/// 仅在诊断文案相对上次写入发生变化时才写存档键，彻底避免每 tick 标脏存档。
+pub(crate) fn save_diag_if_changed(ctx: &mut StableServerCtx<'_>, key: &str, val: &str) {
+    let same = lock_played()
+        .last_diag
+        .get(key)
+        .map(String::as_str)
+        == Some(val);
+    if same {
+        return;
+    }
+    if ctx.save_get_string(key).as_deref() != Some(val) {
+        ctx.save_set_string(key, val);
+    }
+    lock_played()
+        .last_diag
+        .insert(key.to_string(), val.to_string());
 }
 
 // 所有写操作都走这三个包装：先让相关缓存失效再写，避免同 tick 内读到旧值。

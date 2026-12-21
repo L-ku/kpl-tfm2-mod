@@ -155,13 +155,13 @@ pub(crate) fn team_stadium_name(ctx: &StableServerCtx<'_>, tid: usize) -> Option
 }
 
 pub(crate) fn league_region(ctx: &StableServerCtx<'_>, lid: usize) -> Option<i64> {
-    if let Some(v) = lock_tick().league_region.get(&lid).copied() {
+    if let Some(v) = lock_played().league_region.get(&lid).copied() {
         return v;
     }
     let v = ctx
         .record_get_json(RecordKindV1::League, lid, "region_id")
         .and_then(|s| s.trim().parse::<i64>().ok());
-    lock_tick().league_region.insert(lid, v);
+    lock_played().league_region.insert(lid, v);
     v
 }
 
@@ -187,7 +187,7 @@ pub(crate) fn team_in_sab_league(ctx: &StableServerCtx<'_>, t: usize) -> bool {
 /// 原版存档计数恒为 0；已装 `kpl_real` 即使有多队同时改名换队徽仍远高于 12。
 /// 主场名兜底、持久化锚点与缺口反推都以此为前置闸，确保绝不误认原版存档。
 pub(crate) fn has_kpl_real_signals(ctx: &StableServerCtx<'_>) -> bool {
-    if let Some(v) = lock_tick().kpl_pack_signal {
+    if let Some(v) = lock_played().kpl_pack_signal {
         return v;
     }
     let mut hits = 0usize;
@@ -206,7 +206,7 @@ pub(crate) fn has_kpl_real_signals(ctx: &StableServerCtx<'_>) -> bool {
         }
     }
     let ok = hits >= 12;
-    lock_tick().kpl_pack_signal = Some(ok);
+    lock_played().kpl_pack_signal = Some(ok);
     ok
 }
 
@@ -723,13 +723,16 @@ pub(crate) fn seat_latest_finished_tag(ctx: &StableServerCtx<'_>) -> Option<(usi
         let Some(po) = seat_po_mids(ctx, tag) else {
             continue;
         };
-        if !po.iter().all(|&m| is_played(ctx, m)) {
+        if !playoff_all_played(ctx, &po) {
             continue;
         }
         let last = po
             .iter()
             .map(|&m| match_date(ctx, m))
-            .filter_map(|d| (d.len() >= 10).then(|| d[..10].to_string()))
+            .filter_map(|d| {
+                let day = d.get(..10)?;
+                (!day.starts_with("2099")).then(|| day.to_string())
+            })
             .max()
             .unwrap_or_default();
         let take = match &best {
@@ -1319,6 +1322,20 @@ pub(crate) fn maybe_seat_tournament(ctx: &mut StableServerCtx<'_>) {
     }
     ctx.save_set_string(&format!("{SEAT_SLOT_PREFIX}result_{}", tag), &holder_str);
     ctx.save_set_string(&done_key, "1");
+    let seat_summary = if swaps.is_empty() {
+        format!(
+            "临时席位保级成功：{}、{}",
+            team_name(ctx, new_holders[0]),
+            team_name(ctx, new_holders[1]),
+        )
+    } else {
+        let parts: Vec<String> = swaps
+            .iter()
+            .map(|(chall, holder, _)| format!("{} ↑ / {} ↓", team_name(ctx, *chall), team_name(ctx, *holder)))
+            .collect();
+        format!("席位更替：{}", parts.join("；"))
+    };
+    attach_seat_note_to_honor(ctx, tag, &seat_summary);
     let stale = release_stale_seat_tags(ctx, Some(tag));
     if !stale.is_empty() {
         ctx.save_set_string("kpl_diag_seat_stale", stale.trim());

@@ -1,11 +1,11 @@
 {
   "name": "KPL SAB 赛制 / KPL SAB League Format",
   "author": "L-ku",
-  "version": "2.2.4",
+  "version": "2.4.0",
   "mod_type": "native",
   "contains_code": true,
-  "description": "KPL 完整赛制扩展（需配合数据包「KPL + Real LoL Teams」使用，按 Home 键打开综合赛制面板）：\n• 常规赛：18 队首轮抽签分三组，三轮单循环（45 场）每轮清零重分 S/A/B，第二轮后 4 场 BO7 卡位赛；季末 12 队 BO7 双败季后赛（16 场）+ 7-10 名排位；赛季末 2 场 BO7 席位赛（K甲前 2 vs 临时席位）。\n• 年总与特色：五大主赛区年度积分 + 12 队擂台资格赛 + 突围赛挑对手 + 年总小组赛 BO5/淘汰赛 BO7 + 7 人锁定大名单与直进 8 强大师轮换（含转播动画）+ 单机 3+2 分段 5Ban（面板可切换）。\n• v2.2.4 更新：修复同进程切档/开新档残留、无赛日误触发败后战队聊天、卡位赛被覆盖回 BO5；全面加固自建队与改名/上传自定义队徽兼容（席位持久化、跳槽防劫持、夏季席位赛与 K甲 抽签修复、跨转会保留 KPL 真实选手名、数据包自检防误报）。\n\nKPL SAB Format (use with \"KPL + Real LoL Teams\"; press Home for dashboard): 18-team 3-round S/A/B split, BO7 Card/Playoff/Seat tournaments, Annual Points/Qualifiers/Breaker, 7-man Master Rotation, and toggleable singleplayer 3+2 5-Ban. v2.2.4 fixes save-switching, phantom post-loss chats, Card Match BO7, and hardens expansion/renamed/custom-logo team compatibility.",
-  "last_updated": "2026-12-19",
+  "description": "KPL 完整赛制扩展（配合「KPL + Real LoL Teams」使用，按 Home 打开综合赛制面板）：\n• 完整赛制：18 队首轮抽签三组、三轮单循环重分 S/A/B + BO7 卡位赛；15 场 BO7 季后赛（财务直入收支明细）+ 季末席位赛；年总擂台赛、突围赛挑对手、7 人大名单大师轮换、单机 3+2 分段 5Ban；全 18 队加权最佳阵容、五大分路王、荣誉殿堂与颁奖盛典动画。\n• v2.4.0 大一统更新：S/A/B 三组合并入统一「中国」赛区（球探/国服单排/排名/青训合体，K甲独立守区零崩溃，排名页自动叠加分组徽标）；彻底消灭 A/B 假冠军并修复 A 组夺冠奖杯与赞助奖金；全服 CN 语言互通与单排合服、跨组公开新闻桥接、挂名队训练赛改写为跨组真队；第一轮综合赛制面板动态切「一组/二组/三组」。\n\nKPL SAB Format v2.4.0 (press Home): Unified China region for S/A/B (KGL separate), single KPL champion & fixed Group A trophies/sponsors, CN language & solo-rank merge, cross-group public news & scrims, and Round 1 Group 1/2/3 dashboard.",
+  "last_updated": "2026-12-21",
   "dependencies": [
     {
       "mod_id": "base",

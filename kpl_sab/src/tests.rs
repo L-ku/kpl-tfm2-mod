@@ -13,11 +13,15 @@ fn all_prod_source() -> String {
         include_str!("playoffs.rs"),
         include_str!("annual.rs"),
         include_str!("sab.rs"),
+        include_str!("unify.rs"),
         include_str!("diag.rs"),
+        include_str!("honors.rs"),
         include_str!("rotation.rs"),
         include_str!("ban5.rs"),
         include_str!("client_ui.rs"),
         include_str!("client_rot.rs"),
+        include_str!("client_honors.rs"),
+        include_str!("client_gala.rs"),
     ] {
         for line in part.lines() {
             if let Some(rest) = line.strip_prefix("pub(crate) ") {
@@ -40,8 +44,28 @@ fn all_prod_source() -> String {
 /// 用例先拿这把锁，等价于串行执行。
 static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+struct CacheTestGuard(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Drop for CacheTestGuard {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            CACHE_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+}
+
+std::thread_local! {
+    static CACHE_LOCK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cache_test_guard() -> CacheTestGuard {
+    let depth = CACHE_LOCK_DEPTH.with(|d| d.get());
+    if depth > 0 {
+        return CacheTestGuard(None);
+    }
+    let g = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    CACHE_LOCK_DEPTH.with(|d| d.set(1));
+    CacheTestGuard(Some(g))
 }
 
 /// UI 源必须能解析成「单节点 + 子节点树」，否则 spawn 会被 host 拒绝。
@@ -76,7 +100,7 @@ fn sources_parse_into_node_trees() {
     assert_eq!(
         kids,
         [
-            "title", "sub", "sab_tab", "an_tab", "po_tab", "rot_tab", "state", "close"
+            "title", "sub", "sab_tab", "an_tab", "po_tab", "rot_tab", "hon_tab", "state", "close"
         ]
     );
 
@@ -264,20 +288,19 @@ fn prize_news_wan_units() {
     assert_eq!(yi_to_wan(0.0), 0);
 }
 
-/// 奖金累加：亿量纲与原始量纲两种存储都要加对，且不能把整数加成浮点尾巴。
+/// 奖金累加：统一按游戏实际 `Team.total_balance` 原始韩元单位（1 亿 = 1e8）累加，
+/// 修复旧版 `|v| < 1e6` 误按 `1.0` 缩放导致濒临破产/负余额俱乐部少发 1e8 倍的缺陷。
 #[test]
 fn prize_amount_scaling() {
-    // 亿量纲（data_setting 里的 money=116）
-    assert_eq!(add_amount("116", 10.0).as_deref(), Some("126"));
-    assert_eq!(add_amount("116", 1.5).as_deref(), Some("117.5"));
-    // 原始量纲（1 亿 = 1e8）
     assert_eq!(add_amount("11600000000", 10.0).as_deref(), Some("12600000000"));
     assert_eq!(
         add_amount("11600000000", 0.8).as_deref(),
         Some("11680000000")
     );
-    // 0 / 读不到的异常值不能 panic
-    assert_eq!(add_amount("0", 10.0).as_deref(), Some("10"));
+    // 余额接近 0 或负债时也必须按 1e8 正常发放
+    assert_eq!(add_amount("0", 10.0).as_deref(), Some("1000000000"));
+    assert_eq!(add_amount("-500000", 3.5).as_deref(), Some("349500000"));
+    assert_eq!(add_amount("100.5", 1.2).as_deref(), Some("120000100.5"));
     assert!(add_amount("not a number", 10.0).is_none());
 }
 
@@ -477,7 +500,7 @@ fn header_labels_never_cover_buttons() {
         .iter()
         .filter(|k| k.src.contains("color_icon_button"))
         .collect();
-    assert_eq!(buttons.len(), 5, "four tabs + close");
+    assert_eq!(buttons.len(), 6, "five tabs + close");
     for lbl in header.kids.iter().filter(|k| k.src.contains(":label")) {
         assert!(
             lbl.src.contains("ignore_event: true"),
@@ -516,6 +539,10 @@ fn every_ui_source_parses_and_has_no_comments() {
         ("rot_page_src", rot_page_src()),
         ("rot_player_btn_src(0)", rot_player_btn_src(0)),
         ("rot_d8_row_src(0)", rot_d8_row_src(0)),
+        ("hon_page_src", hon_page_src()),
+        ("hon_hist_row_src(0)", hon_hist_row_src(0)),
+        ("gala_stage_src", gala_stage_src()),
+        ("GALA_INV_SRC", GALA_INV_SRC.to_string()),
         ("LINEUP_WARN_SRC", LINEUP_WARN_SRC.to_string()),
         ("LINEUP_LOCK_BTN_SRC", LINEUP_LOCK_BTN_SRC.to_string()),
         ("sab_row_src(0)", sab_row_src(0)),
@@ -544,9 +571,21 @@ fn every_ui_source_parses_and_has_no_comments() {
     assert_eq!(root.kids.len(), 1);
     assert_eq!(root.kids[0].name, "fade");
     assert!(root.src.contains("z: 2000"), "root must lift the whole popup layer");
-    // 这里只覆盖静态源；三页各自的内容由 po_redraw* 填，不属于本测试。
-    for page in [sab_page_src(), an_page_src(), rot_page_src()] {
+    // 这里只覆盖静态源；各页各自的内容由 po_redraw* 填，不属于本测试。
+    for page in [sab_page_src(), an_page_src(), rot_page_src(), hon_page_src()] {
         assert!(!page.contains("z:"), "pages must not set z: either");
+    }
+    // 颁奖盛典与邀请函仅根节点可设 z:，所有子节点严禁写 z:
+    for (label, src) in [("gala_stage_src", gala_stage_src()), ("GALA_INV_SRC", GALA_INV_SRC.to_string())] {
+        let root_n = po_parse_node(&src).unwrap_or_else(|| panic!("{label} parses"));
+        assert!(root_n.src.contains("z:"), "{label} root should lift popup layer");
+        fn assert_no_child_z(label: &str, nodes: &[PoNode]) {
+            for k in nodes {
+                assert!(!k.src.contains("z:"), "{label} child #{} must not set z:", k.name);
+                assert_no_child_z(label, &k.kids);
+            }
+        }
+        assert_no_child_z(label, &root_n.kids);
     }
 }
 
@@ -908,17 +947,48 @@ fn qual_schedule_pushes_conflicts_to_later_days() {
     assert!(slots.iter().filter(|&&(d, _)| d == 0).count() <= 3);
 }
 
-/// 新排期的总天数必须**仍是 12 天**（`TAIL_QUAL_DAYS`）。
-///
-/// 这条钉死「改配对本可以不动 SeasonTail」这个前提：旧顺序配「一天一队一场」
-/// 要 14 天（越界），按轮配对才是 12 天。若有人改回旧顺序，这条会红。
+/// 擂台赛新排期：大师组与精英组全部 12 支队均为 0 背靠背（相邻比赛至少间隔 1 天），
+/// 且总天数恰好落在 `TAIL_QUAL_DAYS`（13 天，含第 7 天中段休赛日）。
 #[test]
 fn round_pairs_fit_in_twelve_days() {
     let m: Vec<usize> = (0..6).collect();
     let e: Vec<usize> = (100..106).collect();
-    let slots = qual_schedule(&qual_pairs(&m, &e), QUAL_MATCHES_PER_DAY as usize);
+    let pairs = qual_pairs(&m, &e);
+    let slots = qual_arena_schedule(&pairs, QUAL_MATCHES_PER_DAY as usize);
     let days = slots.iter().map(|&(d, _)| d).max().unwrap() + 1;
     assert_eq!(days as i64, TAIL_QUAL_DAYS, "应在 {TAIL_QUAL_DAYS} 天内排完，实得 {days} 天");
+
+    // 校验全部 12 支队（大师 6 + 精英 6）零背靠背：任意相邻两场比赛日差 >= 2。
+    for &t in m.iter().chain(e.iter()) {
+        let mut tdays: Vec<usize> = pairs
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(a, b))| a == t || b == t)
+            .map(|(i, _)| slots[i].0)
+            .collect();
+        tdays.sort_unstable();
+        assert_eq!(tdays.len(), 6, "队伍 {t} 应打满 6 场");
+        for w in tdays.windows(2) {
+            assert!(
+                w[1] >= w[0] + 2,
+                "队伍 {t} 出现同天或连续背靠背比赛：{tdays:?}"
+            );
+        }
+    }
+    // 每天最多 3 场
+    let mut cnt = std::collections::HashMap::<usize, usize>::new();
+    for &(d, _) in &slots {
+        *cnt.entry(d).or_default() += 1;
+    }
+    for (d, n) in cnt {
+        assert!(n <= QUAL_MATCHES_PER_DAY as usize, "第 {d} 天排了 {n} 场");
+    }
+    // 带固定已打场次的 `no_b2b` 排期也不应给固定队安排紧邻次日比赛
+    let fixed_pairs = vec![(1usize, 100usize), (1, 101), (2, 100)];
+    let fixed_slots = qual_schedule_with_fixed_gap(&fixed_pairs, 3, &[Some((0, 0)), None, None], true);
+    assert_eq!(fixed_slots[0].0, 0);
+    assert!(fixed_slots[1].0 >= 2, "队 1 固定第 0 天后次场至少应在第 2 天");
+    assert!(fixed_slots[2].0 >= 2, "队 100 固定第 0 天后次场至少应在第 2 天");
 }
 
 /// 迁移：一场没打 ⇒ 重排成新配对顺序；有已打的 ⇒ 一个字节都不许动。
@@ -1602,10 +1672,10 @@ fn worst_case_tail_ends_exactly_on_new_years_eve() {
     assert_eq!(t.ko_end, "2026-12-31", "最差年份必须正好 12-31 结束");
     // 顺带钉住几个关键节点，防止插入空档时把阶段挤错位。
     assert_eq!(t.qual_start, "2026-11-01", "夏季总决赛后留 6 天");
-    assert_eq!(t.bo1_start, "2026-11-13", "BO1 紧接擂台赛");
-    assert_eq!(t.breaker_day, "2026-11-25", "BO1 后留 2 天");
-    assert_eq!(t.draw_day, "2026-11-27", "突围赛后 1 天抽签");
-    assert_eq!(t.group_start, "2026-12-09", "抽签后 11 天长假");
+    assert_eq!(t.bo1_start, "2026-11-14", "BO1 紧接 13 天无背靠背擂台赛");
+    assert_eq!(t.breaker_day, "2026-11-26", "BO1 后留 2 天");
+    assert_eq!(t.draw_day, "2026-11-28", "突围赛后 1 天抽签");
+    assert_eq!(t.group_start, "2026-12-09", "抽签后 10 天长假（年总小组赛日期不变）");
     assert_eq!(t.ko_start, "2026-12-18", "小组赛 8 天 + 衔接 1 天");
 }
 
@@ -3852,12 +3922,8 @@ impl FakeServer {
     }
     fn with_ctx<R>(&mut self, f: impl FnOnce(&mut StableServerCtx<'_>) -> R) -> R {
         use std::ffi::c_void;
-        // 服务端 TickCache / PlayedCache 为进程全局单例；串行化 FakeServer 测试避免并行跑测互相污染缓存。
-        static FAKE_SERVER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _test_guard = FAKE_SERVER_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // 与 `cache_invariants` 共用同一把全局缓存测试锁，彻底消除并行跑测时的缓存竞态。
+        let _test_guard = cache_test_guard();
         unsafe fn write_two_call(
             src: &[u8],
             buf: *mut u8,
@@ -4109,7 +4175,7 @@ impl FakeServer {
 
 #[test]
 fn same_process_save_switch_resets_cursor_caches_and_re_runs_startup() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = cache_test_guard();
 
     // 1. 纯函数游标同步策略：空缓冲归零；有残留事件则跳到最新 seq。
     assert_eq!(resolve_cursor_on_server_start(&[]), 0);
@@ -4219,7 +4285,7 @@ fn all_match_writes_route_through_match_ops() {
 /// 行为测试（FakeServer）：验证 `match_ops` 领域层对「未开打 / 已开打 1 小局 / 已完赛」三态的硬守卫。
 #[test]
 fn match_ops_domain_guards_block_mutating_started_or_finished_matches() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = cache_test_guard();
     let mut srv = FakeServer::default();
     // 100: 未开打；101: 进行中（已有 1 小局回放）；102: 已完赛（running_state=End）
     srv.add_record(
@@ -4296,7 +4362,7 @@ fn match_ops_domain_guards_block_mutating_started_or_finished_matches() {
 /// ② `remove_card_matches` 仅把未开打的卡位赛退回 `2099-12-31`，已完赛卡位赛保留真实历史日期。
 #[test]
 fn set_bo_and_remove_card_matches_preserve_card_bo7_and_finished_dates() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = cache_test_guard();
     let mut srv = FakeServer::default();
     // S 容器：常规赛 10, 11 + 追加卡位赛 200（已完赛）、201（未开打）
     srv.add_record(
@@ -4362,7 +4428,7 @@ fn set_bo_and_remove_card_matches_preserve_card_bo7_and_finished_dates() {
 /// 卡位赛、席位赛与无索引已完赛 `2099` 场次，同时保持未开打孤儿场次停在 `2099-12-31`。
 #[test]
 fn heal_played_2099_dates_restores_card_seat_and_unindexed_matches_on_load() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = cache_test_guard();
     let mut srv = FakeServer::default();
     let mut comp_mids: Vec<usize> = (1..=45).collect();
     let mids_json = format!(
@@ -4482,7 +4548,7 @@ fn json_parsers_handle_edge_cases_and_escaped_strings() {
 /// 以及个别队伍连名带队徽一起自定义，同时原版未装 `kpl_real` 时仍可靠推送缺失提示。
 #[test]
 fn data_pack_check_supports_renamed_and_expansion_teams_and_warns_vanilla() {
-    let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = cache_test_guard();
 
     // 0. 纯逻辑阈值边界
     assert!(!is_data_pack_present(0, 0));
@@ -5388,4 +5454,2129 @@ fn rename_cn_all_preserves_ascii_kpl_pros_after_transfer_to_expansion_team() {
             "localized name should be Chinese: {renamed_rand}"
         );
     });
+}
+
+#[test]
+fn server_hot_path_caches_and_diag_dedup_work_across_ticks() {
+    let mut fs = FakeServer::default();
+    fs.add_record(
+        RecordKindV1::League,
+        1,
+        &[("name", "\"TACC\""), ("region_id", "1"), ("prize_money", "[10,5,3]")],
+    );
+    fs.add_record(
+        RecordKindV1::League,
+        2,
+        &[("name", "\"TACC2\""), ("region_id", "1"), ("prize_money", "[10,5,3]")],
+    );
+    fs.add_record(
+        RecordKindV1::League,
+        3,
+        &[("name", "\"TACJ\""), ("region_id", "5"), ("prize_money", "[6,3,1.5]")],
+    );
+    fs.add_record(
+        RecordKindV1::Match,
+        50,
+        &[("running_state", "\"End\""), ("date", "\"2026-03-01T17:00:00\"")],
+    );
+
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+
+        // 1. league_id_by_name + league_region + prizes_zeroed 跨 tick 留存
+        assert_eq!(league_id_by_name(ctx, "TACC"), Some(1));
+        assert_eq!(league_region(ctx, 1), Some(1));
+        zero_ab_prizes(ctx);
+        assert!(lock_played().prizes_zeroed);
+        // v2.3.0：TACC 保留并升级为 KPL 10 档阶梯递减奖金表，TACC2/TACJ 清零。
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::League, 1, "prize_money").as_deref(),
+            Some("[10.0,5.0,3.5,2.5,2.0,1.5,1.2,1.0,0.8,0.6]")
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::League, 2, "prize_money").as_deref(),
+            Some("[0.0,0.0,0.0]")
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::League, 3, "prize_money").as_deref(),
+            Some("[0.0,0.0,0.0]")
+        );
+        // zero_ab_prizes 写 League 后应先令 league_by_name/league_region 失效，再次查询后跨 tick 留存
+        assert!(lock_played().league_by_name.is_empty());
+        assert_eq!(league_id_by_name(ctx, "TACC"), Some(1));
+        assert_eq!(league_region(ctx, 1), Some(1));
+        // 清空 per-tick 缓存后，跨 tick 缓存依然命中
+        cache_clear();
+        assert_eq!(lock_played().league_by_name.get("TACC").copied(), Some(Some(1)));
+        assert_eq!(lock_played().league_region.get(&1).copied(), Some(Some(1)));
+        assert!(lock_played().prizes_zeroed);
+
+        // 2. PlayedCache.done 记住已完赛场次，且 MatchFinished 事件不会将其整表清空
+        assert!(is_played(ctx, 50));
+        assert!(lock_played().done.contains(&50));
+        cache_invalidate(RecordKindV1::Match, 50);
+        assert!(!lock_played().done.contains(&50), "显式写 Match 必须令该场 done 失效");
+        assert!(is_played(ctx, 50));
+        assert!(lock_played().done.contains(&50));
+
+        // 3. save_diag_if_changed 去重：内存命中后不重复写存档
+        save_diag_if_changed(ctx, "kpl_diag_test", "same");
+        assert_eq!(ctx.save_get_string("kpl_diag_test").as_deref(), Some("same"));
+        assert_eq!(
+            lock_played().last_diag.get("kpl_diag_test").map(String::as_str),
+            Some("same")
+        );
+        save_diag_if_changed(ctx, "kpl_diag_test", "changed");
+        assert_eq!(ctx.save_get_string("kpl_diag_test").as_deref(), Some("changed"));
+
+        // 4. played_cache_full_reset 彻底清空跨 tick 缓存
+        played_cache_full_reset();
+        assert!(!lock_played().prizes_zeroed);
+        assert!(lock_played().league_by_name.is_empty());
+        assert!(lock_played().done.is_empty());
+        assert!(lock_played().last_diag.is_empty());
+    });
+}
+
+#[test]
+fn engine6_ranking_supports_080_seeded_double_elim_legacy_and_single_elim() {
+    // 1. 0.8.0 种子双败（3v6, 4v5 首轮单败淘汰，1/2 名进胜者组 R2，负者掉败者组）
+    //    slot0: 30 win vs 60 lose (60=5/6)
+    //    slot1: 40 win vs 50 lose (50=5/6)
+    //    slot2: 10 win vs 30 lose (30 掉败者组!)
+    //    slot3: 40 win vs 20 lose (20 掉败者组!)
+    //    slot4: 10 win vs 40 lose (胜决: 10 进决赛, 40 掉败决)
+    //    slot5: 20 win vs 30 lose (败 R1: 30=第4)
+    //    slot6: 20 win vs 40 lose (败决: 40=第3, 20 进决赛)
+    //    slot7: 20 win vs 10 lose (总决赛: 20=冠, 10=亚)
+    let seeded_res = [
+        (30, 60),
+        (40, 50),
+        (10, 30),
+        (40, 20),
+        (10, 40),
+        (20, 30),
+        (20, 40),
+        (20, 10),
+    ];
+    assert_eq!(
+        engine6_ranking_pure(&seeded_res, Some(true)),
+        Some(vec![20, 10, 40, 30, 60, 50]),
+        "0.8.0 seeded_double_elimination=true 应正确解析 1-6 名（5/6 来自 slot0/slot1）"
+    );
+    assert_eq!(
+        engine6_ranking_pure(&seeded_res, None),
+        Some(vec![20, 10, 40, 30, 60, 50]),
+        "即使缺 seeded_double_elimination 字段也应无歧义自动识别 0.8.0 拓扑"
+    );
+
+    // 2. 0.6.5/0.7.0 旧双败（slot0=1v4, slot1=2v3, slot2=6vL0, slot3=5vL1, slot4=W0vW1, slot5=W2vW3, slot6=L4vW5, slot7=W4vW6）
+    let legacy_res = [
+        (10, 40),
+        (20, 30),
+        (40, 60),
+        (30, 50),
+        (10, 20),
+        (40, 30),
+        (20, 40),
+        (10, 20),
+    ];
+    assert_eq!(
+        engine6_ranking_pure(&legacy_res, Some(false)),
+        Some(vec![10, 20, 40, 30, 60, 50])
+    );
+    assert_eq!(
+        engine6_ranking_pure(&legacy_res, None),
+        Some(vec![10, 20, 40, 30, 60, 50])
+    );
+
+    // 3. 单败淘汰制（6 队 5 场：R1 2 场 + 半决赛 2 场 + 总决赛 1 场）
+    let single_res = [(30, 60), (40, 50), (10, 30), (20, 40), (10, 20)];
+    assert_eq!(
+        engine6_ranking_pure(&single_res, None),
+        Some(vec![10, 20, 40, 30, 50, 60])
+    );
+
+    // 4. 端到端 FakeServer：0.8.0 新档 4 个海外赛区全部 seeded_double_elimination=true ⇒ 年总积分榜必含 40 支海外队（不会退化成只剩 CN 12 队）
+    let mut fs = FakeServer::default();
+    let mut next_mid = 100usize;
+    let mut add_finished = |fs: &mut FakeServer, w: usize, l: usize, day: &str| -> usize {
+        let mid = next_mid;
+        next_mid += 1;
+        fs.add_record(
+            RecordKindV1::Match,
+            mid,
+            &[
+                (
+                    "running_state",
+                    &format!("{{\"End\":{{\"winner\":{w},\"team1_score\":3,\"team2_score\":1}}}}"),
+                ),
+                ("date", &format!("\"{day}T17:00:00\"")),
+                ("team1", &format!("{{\"Normal\":{w}}}")),
+                ("team2", &format!("{{\"Normal\":{l}}}")),
+            ],
+        );
+        mid
+    };
+    for (idx, (lname, reg)) in [("TACK", 0), ("TACE", 2), ("TACA", 3), ("TACS", 4)]
+        .iter()
+        .enumerate()
+    {
+        let lid = idx + 10;
+        let cid = idx + 100;
+        let base_t = idx * 10; // 0..9, 10..19, 20..29, 30..39（含 team id=0!）
+        for k in 0..10 {
+            let tid = base_t + k;
+            fs.add_record(
+                RecordKindV1::Team,
+                tid,
+                &[
+                    ("name", &format!("\"Team_{lname}_{k}\"")),
+                    ("league_id", &lid.to_string()),
+                ],
+            );
+        }
+        let mut reg_mids = Vec::new();
+        for _ in 0..45 {
+            reg_mids.push(add_finished(&mut fs, base_t, base_t + 1, "2026-03-10"));
+        }
+        let t = |k: usize| base_t + k;
+        let po_pairs = [
+            (t(2), t(5)),
+            (t(3), t(4)),
+            (t(0), t(2)),
+            (t(3), t(1)),
+            (t(0), t(3)),
+            (t(1), t(2)),
+            (t(1), t(3)),
+            (t(1), t(0)),
+        ];
+        let po_mids: Vec<usize> = po_pairs
+            .iter()
+            .map(|&(w, l)| add_finished(&mut fs, w, l, "2026-04-20"))
+            .collect();
+        let standings_json = format!(
+            "{{{}}}",
+            (0..10)
+                .map(|k| format!(
+                    "\"{}\":{{\"win\":{},\"lose\":{},\"set_win\":{},\"set_lose\":0}}",
+                    t(k),
+                    10 - k,
+                    k,
+                    (10 - k) * 2
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        fs.add_record(
+            RecordKindV1::League,
+            lid,
+            &[
+                ("name", &format!("\"{lname}\"")),
+                ("region_id", &reg.to_string()),
+                ("competitions", &format!("[{cid}]")),
+            ],
+        );
+        fs.add_record(
+            RecordKindV1::LeagueCompetition,
+            cid,
+            &[
+                ("league_type", "\"Spring\""),
+                ("seeded_double_elimination", "true"),
+                ("finalized", "true"),
+                (
+                    "matches",
+                    &format!(
+                        "[{}]",
+                        reg_mids.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",")
+                    ),
+                ),
+                (
+                    "playoffs",
+                    &format!(
+                        "[{}]",
+                        po_mids.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",")
+                    ),
+                ),
+                ("standings", &standings_json),
+            ],
+        );
+    }
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        let mut trace = String::new();
+        let table = annual_table(ctx, &mut trace);
+        assert_eq!(
+            table.len(),
+            40,
+            "4 个 0.8.0 种子双败海外赛区必须全部入榜（40 队），trace={trace}"
+        );
+    });
+}
+
+#[test]
+fn masters_ranking_supports_single_and_double_elimination() {
+    // 单败淘汰制（cup_rule = tournament）：8 强共 7 场（4 QF + 2 SF + 1 Final）
+    let mut fs = FakeServer::default();
+    let pairs = [
+        (1, 8, "2026-05-15"),
+        (2, 7, "2026-05-15"),
+        (3, 6, "2026-05-16"),
+        (4, 5, "2026-05-16"),
+        (1, 2, "2026-05-18"),
+        (3, 4, "2026-05-18"),
+        (1, 3, "2026-05-20"),
+    ];
+    let mut mids = Vec::new();
+    for (i, &(w, l, day)) in pairs.iter().enumerate() {
+        let mid = 500 + i;
+        mids.push(mid);
+        fs.add_record(
+            RecordKindV1::Match,
+            mid,
+            &[
+                (
+                    "running_state",
+                    &format!("{{\"End\":{{\"winner\":{w},\"team1_score\":3,\"team2_score\":0}}}}"),
+                ),
+                ("date", &format!("\"{day}T17:00:00\"")),
+                ("team1", &format!("{{\"Normal\":{w}}}")),
+                ("team2", &format!("{{\"Normal\":{l}}}")),
+            ],
+        );
+    }
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        77,
+        &[(
+            "tournament_matches",
+            &format!(
+                "[{}]",
+                mids.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",")
+            ),
+        )],
+    );
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        let rk = masters_ranking(ctx, 77).expect("8 强单败 7 场也必须能算出 1-8 名");
+        assert_eq!(&rk[..2], &[1, 3], "冠亚军应为 1、3");
+        assert_eq!(rk.len(), 8);
+        let sf: HashSet<usize> = rk[2..4].iter().copied().collect();
+        assert_eq!(sf, [2, 4].into_iter().collect(), "3-4 名应为半决赛负者 2、4");
+    });
+}
+
+#[test]
+fn annual_table_and_qual_tag_isolate_across_years() {
+    let mut fs = FakeServer::default();
+    let mut next_mid = 1000usize;
+    let mut add_m = |fs: &mut FakeServer, w: usize, l: usize, day: &str| -> usize {
+        let mid = next_mid;
+        next_mid += 1;
+        fs.add_record(
+            RecordKindV1::Match,
+            mid,
+            &[
+                (
+                    "running_state",
+                    &format!("{{\"End\":{{\"winner\":{w},\"team1_score\":3,\"team2_score\":1}}}}"),
+                ),
+                ("date", &format!("\"{day}T17:00:00\"")),
+                ("team1", &format!("{{\"Normal\":{w}}}")),
+                ("team2", &format!("{{\"Normal\":{l}}}")),
+            ],
+        );
+        mid
+    };
+    // 建 KR 赛区 10 队（2026 夏季已完成 + 2027 春季已完成，2027 夏季尚未开打）
+    for tid in 0..10 {
+        fs.add_record(
+            RecordKindV1::Team,
+            tid,
+            &[("name", &format!("\"KR{tid}\"")), ("league_id", "1")],
+        );
+    }
+    let standings_json = format!(
+        "{{{}}}",
+        (0..10)
+            .map(|k| format!("\"{k}\":{{\"win\":{},\"lose\":{k},\"set_win\":{},\"set_lose\":0}}", 10 - k, (10 - k) * 2))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let mut make_comp = |fs: &mut FakeServer, cid: usize, ty: &str, reg_day: &str, po_day: &str, champ: usize, ru: usize| {
+        let mut reg = Vec::new();
+        for _ in 0..45 {
+            reg.push(add_m(fs, 0, 1, reg_day));
+        }
+        let others: Vec<usize> = (0..6).filter(|&x| x != champ && x != ru).collect();
+        let po_pairs = [
+            (others[0], others[3]),
+            (others[1], others[2]),
+            (champ, others[0]),
+            (ru, others[1]),
+            (champ, ru),
+            (others[0], others[1]),
+            (ru, others[0]),
+            (champ, ru),
+        ];
+        let po: Vec<usize> = po_pairs.iter().map(|&(w, l)| add_m(fs, w, l, po_day)).collect();
+        fs.add_record(
+            RecordKindV1::LeagueCompetition,
+            cid,
+            &[
+                ("league_type", &format!("\"{ty}\"")),
+                ("seeded_double_elimination", "true"),
+                ("finalized", "true"),
+                ("matches", &format!("[{}]", reg.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","))),
+                ("playoffs", &format!("[{}]", po.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","))),
+                ("standings", &standings_json),
+            ],
+        );
+    };
+    // 2026 夏季（cid=10，队 5 夺冠 120 分）
+    make_comp(&mut fs, 10, "Summer", "2026-08-01", "2026-10-20", 5, 4);
+    // 2027 春季（cid=20，队 0 夺冠 100 分）
+    make_comp(&mut fs, 20, "Spring", "2027-03-01", "2027-04-25", 0, 1);
+    fs.add_record(
+        RecordKindV1::League,
+        1,
+        &[("name", "\"TACK\""), ("region_id", "0"), ("competitions", "[10,20]")],
+    );
+    // 2026 已完赛大师赛（cid=30，队 5 夺冠 85 分）
+    let mut m26 = Vec::new();
+    for (w, l, day) in [
+        (5, 6, "2026-05-15"),
+        (4, 7, "2026-05-15"),
+        (3, 8, "2026-05-16"),
+        (2, 9, "2026-05-16"),
+        (5, 4, "2026-05-18"),
+        (3, 2, "2026-05-18"),
+        (5, 3, "2026-05-20"),
+    ] {
+        m26.push(add_m(&mut fs, w, l, day));
+    }
+    fs.add_record(
+        RecordKindV1::Tournament,
+        2,
+        &[("name", "\"Masters\""), ("competitions", "[30]")],
+    );
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        30,
+        &[
+            ("finalized", "true"),
+            ("tournament_matches", &format!("[{}]", m26.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","))),
+        ],
+    );
+    // 2026 历史资格赛归档
+    fs.set_save("qual_setup_1000", "1");
+    fs.set_save("qual_day_1000", "2026-10-27");
+    fs.set_save("qual_mids_1000", "1000,1001");
+
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        assert_eq!(current_season_year(ctx).as_deref(), Some("2027"));
+        let mut trace = String::new();
+        let table = annual_table(ctx, &mut trace);
+        let row5 = table.iter().find(|r| r.team == 5).expect("队 5 应在 2027 春季榜里");
+        assert_eq!(row5.summer, 0, "2027 春季绝不能混入 2026 夏季赛 120 分");
+        assert_eq!(row5.cup, 0, "2027 春季绝不能混入 2026 大师赛 85 分");
+        assert!(!summer_finals_all_done(ctx), "2027 夏季未开打时绝不能因 2026 夏季已完赛而判 true");
+        // drop_duplicate_qual 清理 2027 重复 tag 时，绝不能删掉 2026 历史资格赛键
+        let log = drop_duplicate_qual(ctx, 2000);
+        assert!(log.is_empty(), "历史年份 tag 1000 不应被清理: {log}");
+        assert_eq!(ctx.save_get_string("qual_setup_1000").as_deref(), Some("1"));
+    });
+}
+
+#[test]
+fn multi_year_champions_keeper_preserves_year2_and_discards_only_same_year_dup() {
+    let mut fs = FakeServer::default();
+    fs.add_record(
+        RecordKindV1::League,
+        1,
+        &[("name", "\"TACC\""), ("region_id", "1"), ("competitions", "[10]")],
+    );
+    // 当前年份 2027 的联赛容器
+    let mut reg = Vec::new();
+    for i in 0..45 {
+        let mid = 100 + i;
+        reg.push(mid);
+        fs.add_record(
+            RecordKindV1::Match,
+            mid,
+            &[("date", "\"2027-08-01T17:00:00\""), ("running_state", "\"End\"")],
+        );
+    }
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        10,
+        &[
+            ("league_type", "\"Summer\""),
+            ("matches", &format!("[{}]", reg.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","))),
+        ],
+    );
+    // Champions 含 3 个容器：cid=3 (2026 已完赛)、cid=7 (2027 主容器)、cid=8 (2027 重复抽签容器)
+    fs.add_record(
+        RecordKindV1::Tournament,
+        3,
+        &[("name", "\"Champions\""), ("competitions", "[3,7,8]")],
+    );
+    fs.add_record(RecordKindV1::Match, 301, &[("date", "\"2026-12-09T17:00:00\""), ("running_state", "\"End\"")]);
+    fs.add_record(RecordKindV1::Match, 701, &[("date", "\"2027-11-28T17:00:00\""), ("running_state", "\"Wait\"")]);
+    fs.add_record(RecordKindV1::Match, 801, &[("date", "\"2027-11-28T17:00:00\""), ("running_state", "\"Wait\"")]);
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        3,
+        &[("finalized", "true"), ("group_matches", "[301]"), ("tournament_matches", "[]")],
+    );
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        7,
+        &[("finalized", "false"), ("group_matches", "[701]"), ("tournament_matches", "[]")],
+    );
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        8,
+        &[("finalized", "false"), ("group_matches", "[801]"), ("tournament_matches", "[]")],
+    );
+
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        assert_eq!(current_season_champions_comps(ctx, Some("2027")), vec![7, 8]);
+        assert_eq!(
+            pick_champions_keeper(&current_season_champions_comps(ctx, Some("2027"))),
+            Some(7),
+            "2027 年必须保留 cid=7（绝不能因 2026 cid=3 更小而选到 3）"
+        );
+        maybe_discard_extra_champions(ctx);
+        assert_eq!(
+            ctx.record_get_string(RecordKindV1::Match, 701, "date").as_deref(),
+            Some("2027-11-28T17:00:00"),
+            "2027 主年总容器 cid=7 绝不能被扔进 2099"
+        );
+        assert!(
+            ctx.record_get_string(RecordKindV1::Match, 801, "date")
+                .unwrap_or_default()
+                .starts_with("2099"),
+            "2027 同年重复容器 cid=8 应被废弃到 2099"
+        );
+        assert_eq!(
+            ctx.record_get_string(RecordKindV1::Match, 301, "date").as_deref(),
+            Some("2026-12-09T17:00:00"),
+            "2026 历史年总绝不能被修改"
+        );
+    });
+}
+
+#[test]
+fn retime_schedule_respects_year_boundary_and_swiss_overflow() {
+    let tail = SeasonTail::from_summer_final("2026-10-25").unwrap();
+    // 1. 跨年隔离：2027 年日程事件绝不能被 2026 年改期误拖回 2026-12
+    let mut items = vec![
+        r#"["2026-11-07",{"TournamentGroupMatch":{"index":0,"round":0}}]"#.to_string(),
+        r#"["2027-05-10",{"TournamentGroupMatch":{"index":0,"round":0}}]"#.to_string(),
+        r#"["2027-11-10",{"DrawingTournamentGroup":{"ty":"Champions"}}]"#.to_string(),
+    ];
+    let (out, changed) = retime_schedule(&items, "2026-10-25", &tail);
+    assert!(changed);
+    assert_eq!(schedule_item_day(&out[0]).as_deref(), Some(tail.group_start.as_str()));
+    assert_eq!(schedule_item_day(&out[1]).as_deref(), Some("2027-05-10"));
+    assert_eq!(schedule_item_day(&out[2]).as_deref(), Some("2027-11-10"));
+
+    // 2. 0.8.0 瑞士轮（33 场小组/瑞士轮事件超出默认 8 天窗口）：淘汰赛与抽签必须顺推到末日之后，不撞车
+    items.clear();
+    for i in 0..33 {
+        items.push(format!(
+            r#"["2026-11-{:02}",{{"TournamentGroupMatch":{{"index":{i},"round":0}}}}]"#,
+            1 + (i / 3)
+        ));
+    }
+    items.push(r#"["2026-11-20",{"DrawingTournament":{"ty":"Champions"}}]"#.to_string());
+    items.push(r#"["2026-11-21",{"TournamentMatch":{"index":0,"round":0}}]"#.to_string());
+    let (out2, _) = retime_schedule(&items, "2026-10-25", &tail);
+    let last_group = schedule_item_day(&out2[32]).unwrap();
+    let draw_ko = schedule_item_day(&out2[33]).unwrap();
+    let first_ko = schedule_item_day(&out2[34]).unwrap();
+    assert!(first_ko > last_group, "淘汰赛起点 {first_ko} 必须严格晚于瑞士轮末日 {last_group}");
+    assert_eq!(draw_ko, last_group, "淘汰赛抽签应落在淘汰赛前一天（不早于瑞士轮末日）");
+}
+
+#[test]
+fn spring_cups_fillers_masters_and_challengers_follow_playoff_rank_without_cross_year_dup() {
+    let mut fs = FakeServer::default();
+    // 联赛：TACC(1, reg=1)、TACC2(2, reg=1)、TACJ(3, reg=5)、TACK(4, reg=0)
+    fs.add_record(RecordKindV1::League, 1, &[("name", "\"TACC\""), ("region_id", "1"), ("competitions", "[10]")]);
+    fs.add_record(RecordKindV1::League, 2, &[("name", "\"TACC2\""), ("region_id", "1"), ("competitions", "[11]")]);
+    fs.add_record(RecordKindV1::League, 3, &[("name", "\"TACJ\""), ("region_id", "5"), ("competitions", "[12]")]);
+    fs.add_record(RecordKindV1::League, 4, &[("name", "\"TACK\""), ("region_id", "0"), ("competitions", "[]")]);
+
+    // 18 支真 KPL 队（id 10..27）：10..15 在 S 组，16..21 在 A 组，22..27 在 B 组
+    // 2 支 CN 挂名队（id 30..31）
+    // 10 支海外队（id 50..59，reg=0 KR）
+    let real18: Vec<&str> = KPL_LOGO_NAMES
+        .iter()
+        .map(|(_, n)| *n)
+        .filter(|n| roster_for(n).is_some())
+        .collect();
+    assert_eq!(real18.len(), 18);
+    for (idx, name) in real18.iter().enumerate() {
+        let tid = 10 + idx;
+        let lid = if idx < 6 { 1 } else if idx < 12 { 2 } else { 3 };
+        fs.add_record(
+            RecordKindV1::Team,
+            tid,
+            &[("name", &format!("\"{name}\"")), ("league_id", &lid.to_string())],
+        );
+    }
+    for (idx, name) in ["深圳TCG", "杭州ZQ"].iter().enumerate() {
+        fs.add_record(
+            RecordKindV1::Team,
+            30 + idx,
+            &[("name", &format!("\"{name}\"")), ("league_id", "1")],
+        );
+    }
+    for k in 0..10 {
+        fs.add_record(
+            RecordKindV1::Team,
+            50 + k,
+            &[("name", &format!("\"KR_{k}\"")), ("league_id", "4")],
+        );
+    }
+
+    // 2027 春季 S 容器（cid=10, tag=1000）+ 统一季后赛结果：
+    // 故意让 A 组队 16 爆冷夺冠、17 拿亚军，完整 1-10 名 = [16, 17, 10, 11, 12, 13, 14, 15, 18, 19]
+    // 11-12 名 (A5/A6) = [20, 21]，13-18 名 (B1-B6) = [22, 23, 24, 25, 26, 27]
+    let mut s_reg = Vec::new();
+    for i in 0..45 {
+        let mid = 1000 + i;
+        s_reg.push(mid);
+        fs.add_record(RecordKindV1::Match, mid, &[("date", "\"2027-03-10T17:00:00\""), ("running_state", "\"End\"")]);
+    }
+    // 16 场季后赛（s_po 8 场 + a_po 8 场），索引按 po_mids 交错 [S0,A0,S1,A1,...,S7,A7]
+    // 决定 1-10 名的 5 场：po[14]=S7(1-2), po[15]=A7(3-4), po[13]=A6(5-6), po[11]=A5(7-8), po[7]=A3(9-10)
+    let mut s_po = Vec::new();
+    let mut a_po = Vec::new();
+    for k in 0..8 {
+        s_po.push(2000 + k);
+        a_po.push(2100 + k);
+    }
+    let set_po_res = |fs: &mut FakeServer, mid: usize, w: usize, l: usize| {
+        fs.add_record(
+            RecordKindV1::Match,
+            mid,
+            &[
+                ("date", "\"2027-05-03T19:00:00\""),
+                (
+                    "running_state",
+                    &format!("{{\"End\":{{\"winner\":{w},\"team1_score\":4,\"team2_score\":2}}}}"),
+                ),
+                ("team1", &format!("{{\"Normal\":{w}}}")),
+                ("team2", &format!("{{\"Normal\":{l}}}")),
+            ],
+        );
+    };
+    for &m in s_po.iter().chain(a_po.iter()) {
+        set_po_res(&mut fs, m, 10, 11);
+    }
+    set_po_res(&mut fs, s_po[7], 16, 17); // 1-2: 16, 17
+    set_po_res(&mut fs, a_po[7], 10, 11); // 3-4: 10, 11
+    set_po_res(&mut fs, a_po[6], 12, 13); // 5-6: 12, 13
+    set_po_res(&mut fs, a_po[5], 14, 15); // 7-8: 14, 15
+    set_po_res(&mut fs, a_po[3], 18, 19); // 9-10: 18, 19
+
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        10,
+        &[
+            ("league_type", "\"Spring\""),
+            ("matches", &format!("[{}]", s_reg.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","))),
+            ("playoffs", &format!("[{}]", s_po.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","))),
+        ],
+    );
+    fs.set_save("po_sids_1000", &s_po.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","));
+    fs.set_save("po_aids_1000", &a_po.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(","));
+    fs.set_save("po_a_1000", "16,17,18,19,20,21");
+    fs.set_save("po_b_1000", "22,23,24,25,26,27");
+
+    // 2026 历史已完赛大师赛（cid=1，包含队 10、11、16 —— 用于验证第二年绝不会把去年打过杯赛的强队当成跨年重复队踢出！）
+    fs.add_record(RecordKindV1::Match, 3001, &[("date", "\"2026-05-10T17:00:00\""), ("running_state", "\"End\"")]);
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        1,
+        &[
+            ("finalized", "true"),
+            ("team_seeds", "{\"10\":1,\"11\":2,\"16\":3,\"50\":4}"),
+            ("group_matches", "[3001]"),
+            ("tournament_matches", "[]"),
+        ],
+    );
+
+    // 2027 年 5 月杯赛：
+    //   Challengers E (cid=10, cid 更小!): 6 支 KR (50..55) + 10 支 CN（故意混入挂名队 30/31 + 大师赛种子 16/17 + 乱序 B 组）
+    //   Masters       (cid=12, cid 更大!): 10 支海外 (50..59) + 6 支 CN（引擎按 B 组乱抽进 22/23/24 + S 组 10/11/14）
+    fs.add_record(RecordKindV1::Tournament, 0, &[("name", "\"Challengers E\""), ("competitions", "[10]")]);
+    fs.add_record(RecordKindV1::Tournament, 2, &[("name", "\"Masters\""), ("competitions", "[1,12]")]);
+    fs.add_record(
+        RecordKindV1::Match,
+        4001,
+        &[
+            ("date", "\"2027-05-10T17:00:00\""),
+            ("running_state", "\"Wait\""),
+            ("team1", "{\"Normal\":30}"),
+            ("team2", "{\"Normal\":16}"),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::Match,
+        4002,
+        &[
+            ("date", "\"2027-05-10T17:00:00\""),
+            ("running_state", "\"Wait\""),
+            ("team1", "{\"Normal\":22}"),
+            ("team2", "{\"Normal\":50}"),
+        ],
+    );
+    let chall_teams = [50, 51, 52, 53, 54, 55, 30, 31, 16, 17, 12, 13, 24, 25, 26, 27];
+    let chall_seeds = format!(
+        "{{{}}}",
+        chall_teams.iter().enumerate().map(|(i, t)| format!("\"{t}\":{}", i + 1)).collect::<Vec<_>>().join(",")
+    );
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        10,
+        &[
+            ("finalized", "false"),
+            ("team_seeds", &chall_seeds),
+            ("groups", &format!("[{chall_seeds}]")),
+            ("statistics", &chall_seeds),
+            ("group_matches", "[4001]"),
+            ("tournament_matches", "[]"),
+        ],
+    );
+    let masters_teams = [50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 10, 11, 14, 22, 23, 24];
+    let masters_seeds = format!(
+        "{{{}}}",
+        masters_teams.iter().enumerate().map(|(i, t)| format!("\"{t}\":{}", i + 1)).collect::<Vec<_>>().join(",")
+    );
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        12,
+        &[
+            ("finalized", "false"),
+            ("team_seeds", &masters_seeds),
+            ("groups", &format!("[{masters_seeds}]")),
+            ("statistics", &masters_seeds),
+            ("group_matches", "[4002]"),
+            ("tournament_matches", "[]"),
+        ],
+    );
+
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        // 连续跑 2 个 tick，验证第 1 tick 精确落地、第 2 tick 达到稳定不动点（Masters 不会被 cid 更小的 Challengers E 反踢）
+        for tick in 0..2 {
+            cache_clear();
+            maybe_swap_cup_fillers(ctx);
+            maybe_fix_masters_cn(ctx);
+            maybe_write_challengers(ctx);
+
+            let m_cur: HashSet<usize> = json_num_keys(
+                &ctx.record_get_json(RecordKindV1::TournamentCompetition, 12, "team_seeds").unwrap(),
+            )
+            .into_iter()
+            .filter(|&t| team_is_cn(ctx, t))
+            .collect();
+            let want_masters: HashSet<usize> = [16, 17, 10, 11, 12, 13].into_iter().collect();
+            assert_eq!(
+                m_cur, want_masters,
+                "tick {tick}: 大师赛 CN 6 席必须是春季季后赛 1-6 名（含 A 组爆冷冠军 16 与去年打过的 10/11）"
+            );
+
+            let c_all = json_num_keys(
+                &ctx.record_get_json(RecordKindV1::TournamentCompetition, 10, "team_seeds").unwrap(),
+            );
+            let c_kr: HashSet<usize> = c_all.iter().copied().filter(|&t| !team_is_cn(ctx, t)).collect();
+            assert_eq!(
+                c_kr,
+                [50, 51, 52, 53, 54, 55].into_iter().collect(),
+                "tick {tick}: 5 月挑战者杯 KR 席位必须原样不动"
+            );
+            let c_cn: HashSet<usize> = c_all.into_iter().filter(|&t| team_is_cn(ctx, t)).collect();
+            let want_chall: HashSet<usize> = [14, 15, 18, 19, 20, 21, 22, 23, 24, 25].into_iter().collect();
+            assert_eq!(
+                c_cn, want_chall,
+                "tick {tick}: 5 月挑战者杯 CN 10 席必须是春季季后赛 7-16 名（零挂名、零与大师赛重复）"
+            );
+        }
+    });
+}
+
+/// Phase 1 单测 1：15 场季后赛蓝图、1-10 名次计算（败决负者=季军、R4 负者=殿军）、
+/// 旧档 16 场历史兼容（第 16 场已打完时保留原 3-4 名）与 S 槽编码（0.8.0 种子双败 & 旧双败）。
+#[test]
+fn phase1_15_match_playoffs_and_legacy_16_match_compat() {
+    let s = [10, 11, 12, 13, 14, 15];
+    let a = [16, 17, 18, 19, 20, 21];
+    let plan = po_plan(&s, &a).expect("po_plan must build");
+    assert_eq!(plan.len(), 15, "v2.3.0 季后赛应取消多余 3-4 名赛，固定 15 场");
+    assert_eq!(PO_ROUND_CN.len(), 15);
+
+    // 验证 encode_s_playoffs_order 对 0.8.0 与 0.6.5 的 5/6 名槽位映射正确且 slot7 保持总决赛
+    let po_ids: Vec<usize> = (100..116).collect();
+    let enc_080 = encode_s_playoffs_order(&po_ids, true);
+    assert_eq!(enc_080[0], po_ids[8]);
+    assert_eq!(enc_080[1], po_ids[9]);
+    assert_eq!(enc_080[5], po_ids[10]);
+    assert_eq!(enc_080[6], po_ids[12]);
+    assert_eq!(enc_080[7], po_ids[14]);
+    let enc_old = encode_s_playoffs_order(&po_ids, false);
+    assert_eq!(enc_old[2], po_ids[8]);
+    assert_eq!(enc_old[3], po_ids[9]);
+    assert_eq!(enc_old[7], po_ids[14]);
+
+    let mut fs = FakeServer::default();
+    let mut add_done = |mid: usize, t1: usize, t2: usize, w: usize| {
+        fs.add_record(
+            RecordKindV1::Match,
+            mid,
+            &[
+                ("date", "\"2026-04-20T19:00:00\""),
+                ("team1", &format!("{{\"Normal\":{t1}}}")),
+                ("team2", &format!("{{\"Normal\":{t2}}}")),
+                ("running_state", &format!("{{\"End\":{{\"winner\":{w},\"team1_score\":4,\"team2_score\":1}}}}")),
+            ],
+        );
+    };
+    // 15 场结果：1=10, 2=11, 3=12(败决负者), 4=13(R4负者), 5=14, 6=15, 7=16, 8=17, 9=18, 10=19
+    add_done(po_ids[0], 10, 13, 10);
+    add_done(po_ids[1], 16, 19, 16);
+    add_done(po_ids[2], 11, 12, 11);
+    add_done(po_ids[3], 17, 18, 17);
+    add_done(po_ids[4], 14, 16, 14);
+    add_done(po_ids[5], 15, 17, 15);
+    add_done(po_ids[6], 10, 11, 10);
+    add_done(po_ids[7], 19, 18, 18);  // 9=18, 10=19
+    add_done(po_ids[8], 13, 14, 13);  // 败者14
+    add_done(po_ids[9], 12, 15, 12);  // 败者15
+    add_done(po_ids[10], 13, 12, 12); // R4 败者 = 13 (殿军)
+    add_done(po_ids[11], 16, 17, 16); // 7=16, 8=17
+    add_done(po_ids[12], 12, 11, 11); // 败决败者 = 12 (季军)
+    add_done(po_ids[13], 14, 15, 14); // 5=14, 6=15
+    add_done(po_ids[14], 10, 11, 10); // 总决赛 1=10, 2=11
+    // 第 16 槽（po_ids[15]）未开打（v2.3.0 新制）
+    fs.add_record(
+        RecordKindV1::Match,
+        po_ids[15],
+        &[
+            ("date", "\"2099-12-31T00:00:00\""),
+            ("team1", "{\"Normal\":12}"),
+            ("team2", "{\"Normal\":13}"),
+            ("running_state", "\"Ready\""),
+        ],
+    );
+
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        assert!(playoff_all_played(ctx, &po_ids));
+        assert_eq!(
+            final_ranking(ctx, &po_ids),
+            Some(vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
+            "v2.3.0 15 场制应直接取败决败者为第 3、R4 败者为第 4"
+        );
+    });
+
+    // 历史旧档兼容：若 po_ids[15] 已经完赛且 13 爆冷赢了 12，应保留历史 3=13, 4=12
+    fs.add_record(
+        RecordKindV1::Match,
+        po_ids[15],
+        &[
+            ("date", "\"2026-04-27T19:00:00\""),
+            ("team1", "{\"Normal\":12}"),
+            ("team2", "{\"Normal\":13}"),
+            ("running_state", "{\"End\":{\"winner\":13,\"team1_score\":2,\"team2_score\":4}}"),
+        ],
+    );
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        assert_eq!(
+            final_ranking(ctx, &po_ids),
+            Some(vec![10, 11, 13, 12, 14, 15, 16, 17, 18, 19]),
+            "历史旧档已打完第 16 场 3-4 名赛时必须保留历史名次"
+        );
+    });
+}
+
+/// Phase 1 单测 2：Day 7 原生奖金武装（TACC 10 档 + Champions 提档 + league.kpl 冠名 +
+/// 停放多余 A7 + 0.8.0 S.playoffs 重排 + S.standings 临时写入）以及总决赛完赛后复原 S.standings
+/// 与 `pay_prizes` 不重复加余额。
+#[test]
+fn phase1_day7_native_prize_arming_encoding_and_standings_restore() {
+    let mut fs = FakeServer::default();
+    // 18 真队 + 12 挂名队
+    let real_names = [
+        "成都AG超玩会", "重庆狼队", "北京WB", "广州TTG", "佛山DRG", "苏州KSG",
+        "济南RW侠", "上海EDG.M", "南通Hero久竞", "深圳DYG", "北京JDG", "杭州LGD.NBW",
+        "长沙TES.A", "武汉eStarPro", "西安WE", "桐乡情久", "上海RNG.M", "深圳KLG",
+    ];
+    let filler_names = [
+        "深圳TCG", "武汉GK", "上海DSM", "杭州ZQ",
+        "天津TE", "北京SDG", "南京HZ", "成都MT",
+        "厦门VG", "南昌RF", "苏州LSG", "重庆YTG",
+    ];
+    for (i, n) in real_names.iter().enumerate() {
+        let lid = if i < 6 { 1 } else if i < 12 { 2 } else { 3 };
+        fs.add_record(
+            RecordKindV1::Team,
+            10 + i,
+            &[
+                ("name", format!("\"{n}\"").as_str()),
+                ("league_id", lid.to_string().as_str()),
+                ("total_balance", "5000000000"),
+            ],
+        );
+    }
+    for (i, n) in filler_names.iter().enumerate() {
+        let lid = if i < 4 { 1 } else if i < 8 { 2 } else { 3 };
+        fs.add_record(
+            RecordKindV1::Team,
+            40 + i,
+            &[("name", &format!("\"{n}\"")), ("league_id", &lid.to_string())],
+        );
+    }
+    // 三组联赛 + 年总杯赛
+    fs.add_record(
+        RecordKindV1::League,
+        1,
+        &[
+            ("name", "\"TACC\""),
+            ("full_name", "\"#asset/base/text/ui?league.tacc\""),
+            ("region_id", "1"),
+            ("division", "0"),
+            ("prize_money", "[10,5,3,1.5,0.8,0.73,0.67,0.6,0.53,0.47]"),
+            ("competitions", "[101]"),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::League,
+        2,
+        &[
+            ("name", "\"TACC2\""),
+            ("full_name", "\"#asset/base/text/ui?league.tacc2\""),
+            ("region_id", "1"),
+            ("division", "0"),
+            ("prize_money", "[0.4,0.2,0.12,0.06,0.03]"),
+            ("competitions", "[102]"),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::League,
+        3,
+        &[
+            ("name", "\"TACJ\""),
+            ("full_name", "\"#asset/base/text/ui?league.tacj\""),
+            ("region_id", "5"),
+            ("division", "0"),
+            ("prize_money", "[6,3,1.5,0.8,0.4]"),
+            ("competitions", "[103]"),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::Tournament,
+        9,
+        &[
+            ("name", "\"Champions\""),
+            ("prize_money", "[20,10,5,2.5,1.2]"),
+            ("competitions", "[901]"),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        901,
+        &[
+            ("finalized", "false"),
+            ("group_matches", "[]"),
+            ("tournament_matches", "[]"),
+        ],
+    );
+
+    // 常规赛 45 场全完赛（S=1000..1045, A=2000..2045, B=3000..3045）
+    let mut make_rr = |base: usize, t_start: usize| -> String {
+        let mut ids = Vec::new();
+        for i in 0..45 {
+            let mid = base + i;
+            ids.push(mid.to_string());
+            fs.add_record(
+                RecordKindV1::Match,
+                mid,
+                &[
+                    ("date", "\"2026-04-10T17:00:00\""),
+                    ("team1", &format!("{{\"Normal\":{}}}", t_start)),
+                    ("team2", &format!("{{\"Normal\":{}}}", t_start + 1)),
+                    ("running_state", &format!("{{\"End\":{{\"winner\":{},\"team1_score\":3,\"team2_score\":1}}}}", t_start)),
+                ],
+            );
+        }
+        format!("[{}]", ids.join(","))
+    };
+    let s_rr = make_rr(1000, 10);
+    let a_rr = make_rr(2000, 16);
+    let b_rr = make_rr(3000, 22);
+
+    let orig_s_standings = (0..6)
+        .map(|i| {
+            let tid = 10 + i;
+            let w = 5 - i;
+            format!("\"{tid}\":{{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":{i},\"set_lose\":0,\"set_win\":{},\"win\":{w}}}", w * 3)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let orig_s_standings = format!("{{{orig_s_standings}}}");
+    let orig_a_standings = (0..6)
+        .map(|i| {
+            let tid = 16 + i;
+            let w = 5 - i;
+            format!("\"{tid}\":{{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":{i},\"set_lose\":0,\"set_win\":{},\"win\":{w}}}", w * 3)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let orig_a_standings = format!("{{{orig_a_standings}}}");
+    let orig_b_standings = (0..6)
+        .map(|i| {
+            let tid = 22 + i;
+            let w = 5 - i;
+            format!("\"{tid}\":{{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":{i},\"set_lose\":0,\"set_win\":{},\"win\":{w}}}", w * 3)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let orig_b_standings = format!("{{{orig_b_standings}}}");
+
+    // 季后赛 16 槽（S=5000..5008, A=5100..5108），Day 0..6 全部完赛，Day 7 总决赛 5007 未打、A7 5107 未打
+    let s_po: Vec<usize> = (5000..5008).collect();
+    let a_po: Vec<usize> = (5100..5108).collect();
+    let po_mids: Vec<usize> = (0..8).flat_map(|k| [s_po[k], a_po[k]]).collect();
+    let mut set_po = |slot: usize, t1: usize, t2: usize, w: Option<usize>, day: &str| {
+        let rs = match w {
+            Some(win) => format!("{{\"End\":{{\"winner\":{win},\"team1_score\":4,\"team2_score\":2}}}}"),
+            None => "\"Ready\"".to_string(),
+        };
+        fs.add_record(
+            RecordKindV1::Match,
+            po_mids[slot],
+            &[
+                ("date", &format!("\"{day}T19:00:00\"")),
+                ("team1", &format!("{{\"Normal\":{t1}}}")),
+                ("team2", &format!("{{\"Normal\":{t2}}}")),
+                ("running_state", &rs),
+            ],
+        );
+    };
+    // 故意让 A1(16) 打进总决赛对阵 S1(10)，验证 A 组晋级队在临时 S.standings 与原生发奖中完全兼容
+    set_po(0, 10, 13, Some(10), "2026-04-16");
+    set_po(1, 16, 19, Some(16), "2026-04-16");
+    set_po(2, 11, 12, Some(11), "2026-04-17");
+    set_po(3, 17, 18, Some(17), "2026-04-17");
+    set_po(4, 14, 16, Some(16), "2026-04-18");
+    set_po(5, 15, 17, Some(15), "2026-04-18");
+    set_po(6, 10, 11, Some(10), "2026-04-19");
+    set_po(7, 19, 18, Some(18), "2026-04-19");  // 9=18, 10=19
+    set_po(8, 13, 16, Some(16), "2026-04-20");  // 败者13
+    set_po(9, 12, 15, Some(12), "2026-04-20");  // 败者15
+    set_po(10, 16, 12, Some(16), "2026-04-21"); // R4 败者=12(殿军)
+    set_po(11, 14, 17, Some(14), "2026-04-21"); // 7=14, 8=17
+    set_po(12, 16, 11, Some(16), "2026-04-22"); // 败决败者=11(季军)
+    set_po(13, 13, 15, Some(15), "2026-04-22"); // 5=15, 6=13（15 反超 13！）
+    set_po(14, 10, 16, None, "2026-04-23");     // Day 7 总决赛（未打）
+    set_po(15, 11, 12, None, "2026-04-23");     // 原多余 A7（应停放 2099 并摘除）
+
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        101,
+        &[
+            ("league_type", "\"Spring\""),
+            ("finalized", "false"),
+            ("seeded_double_elimination", "true"),
+            ("matches", &s_rr),
+            ("playoffs", &format!("[{}]", s_po.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))),
+            ("standings", &orig_s_standings),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        102,
+        &[
+            ("league_type", "\"Spring\""),
+            ("finalized", "false"),
+            ("seeded_double_elimination", "true"),
+            ("matches", &a_rr),
+            ("playoffs", &format!("[{}]", a_po.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))),
+            ("standings", &orig_a_standings),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        103,
+        &[
+            ("league_type", "\"Spring\""),
+            ("finalized", "false"),
+            ("seeded_double_elimination", "true"),
+            ("matches", &b_rr),
+            ("playoffs", "[5200,5201,5202,5203,5204,5205,5206,5207]"),
+            ("standings", &orig_b_standings),
+        ],
+    );
+
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        zero_ab_prizes(ctx);
+        // 1) TACC 升级为 10 档阶梯表，A/B 清零，年总提档至 35/18/9/5/2.5
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::League, 1, "prize_money").as_deref(),
+            Some("[10.0,5.0,3.5,2.5,2.0,1.5,1.2,1.0,0.8,0.6]")
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::Tournament, 9, "prize_money").as_deref(),
+            Some("[35.0,18.0,9.0,5.0,2.5]")
+        );
+
+        // 2) Day 7 总决赛前运行 maybe_playoffs：武装原生发奖
+        maybe_playoffs(ctx);
+        assert_eq!(
+            ctx.record_get_string(RecordKindV1::League, 1, "full_name").as_deref(),
+            Some("#asset/base/text/ui?league.kpl"),
+            "进入季后赛后 TACC 展示名应切为 league.kpl"
+        );
+        assert!(
+            match_date(ctx, a_po[7]).starts_with("2099"),
+            "多余 3-4 名排位赛 A7 必须停放至 2099"
+        );
+        assert_eq!(
+            comp_playoff_ids(ctx, 102).as_deref(),
+            Some(&a_po[..8]),
+            "v2.4.0 季后赛期间 A 容器应保持 8 槽（含停放 2099 的 A7），防引擎在 Day 6 误颁假 A 组冠军"
+        );
+        assert_eq!(
+            comp_playoff_ids(ctx, 103).as_deref(),
+            Some(&[][..]),
+            "B 容器 playoffs 必须永久保持为空"
+        );
+        assert_eq!(
+            comp_playoff_ids(ctx, 101).as_deref(),
+            Some(encode_s_playoffs_order(&po_mids, true).as_slice()),
+            "0.8.0 种子双败下 S.playoffs 应在 Day 7 前重排且 slot7 保持总决赛"
+        );
+        assert_eq!(ctx.save_get_string("native_prize_armed_1000").as_deref(), Some("1"));
+        assert!(ctx.save_get_string("po_s_standings_bak_1000").is_some());
+        // 临时 standings 里：5 名(15) 胜场必须高于 6 名(13)，且 7-10 名(14,17,18,19) 递减排在末尾
+        let tmp_rows = standings_ranked(ctx, 101);
+        let pos_of = |tid: usize| tmp_rows.iter().position(|r| r.team == tid).unwrap();
+        assert!(pos_of(15) < pos_of(13), "5 名(15) 必须排在 6 名(13) 前面供引擎区分");
+        assert!(pos_of(14) < pos_of(17) && pos_of(17) < pos_of(18) && pos_of(18) < pos_of(19));
+
+        // 面板发布 SAB 榜应从备份读取原常规赛 S 组，不暴露临时 standings
+        publish_sab_board(ctx);
+        let sab_board = ctx.save_get_string(SAB_BOARD_KEY).unwrap_or_default();
+        assert!(
+            sab_board.starts_with("v2\t3\n") && sab_board.contains("S\t1\t10\t5\t0\t15\t0"),
+            "Day 7 临时切换 standings 期间 SAB 面板应带 v2\\t3 且不抖动：{sab_board}"
+        );
+
+        // 3) 模拟总决赛完成（A1 黑马 16 4:2 击败 S1 10 夺冠！）
+        rec_set_json(
+            ctx,
+            RecordKindV1::Match,
+            po_mids[14],
+            "running_state",
+            "{\"End\":{\"winner\":16,\"team1_score\":2,\"team2_score\":4}}",
+        );
+        cache_clear();
+        maybe_playoffs(ctx);
+
+        // v2.4.0：S.standings 保留 S6 真实常规赛战绩，并用季后赛 4 支 A 组队 (16..19) 替换 4 支挂名队，
+        // 确保 A 组黑马 16 夺冠 100% 记入球队奖杯柜与赞助商目标奖金；A/B 容器 playoffs 清空防假冠军。
+        let restored_s = ctx
+            .record_get_json(RecordKindV1::LeagueCompetition, 101, "standings")
+            .unwrap_or_default();
+        let restored_rows = parse_standings(&restored_s);
+        assert_eq!(restored_rows.len(), 10, "恢复后 S.standings 应满 10 队（S6 + A1..A4）");
+        assert!(
+            restored_rows.iter().any(|r| r.team == 10 && r.win == 5 && r.lose == 0),
+            "S1 常规赛战绩必须无损保留"
+        );
+        for atid in [16usize, 17, 18, 19] {
+            assert!(
+                restored_rows.iter().any(|r| r.team == atid),
+                "季后赛 A 组战队 {atid} 必须写入 S.standings 以保证奖杯与赞助归属"
+            );
+        }
+        assert!(
+            !restored_rows.iter().any(|r| r.team >= 30),
+            "恢复后 S.standings 不应再含挂名队"
+        );
+        assert_eq!(
+            comp_playoff_ids(ctx, 102).as_deref(),
+            Some(&[][..]),
+            "Day 7 结束后 A 容器 playoffs 必须清空，杜绝假 A 组冠军"
+        );
+        assert_eq!(
+            comp_playoff_ids(ctx, 103).as_deref(),
+            Some(&[][..]),
+            "Day 7 结束后 B 容器 playoffs 必须保持为空，杜绝假 B 组冠军"
+        );
+        // Day 7 后再发 SAB 面板：S 列必须严格只列 6 支 S 组真队，绝不把 A1..A4 重复显示到 S 列！
+        publish_sab_board(ctx);
+        let post_board = ctx.save_get_string(SAB_BOARD_KEY).unwrap_or_default();
+        let s_lines: Vec<&str> = post_board.lines().filter(|l| l.starts_with("S\t")).collect();
+        assert_eq!(
+            s_lines.len(),
+            6,
+            "Day 7 后 SAB 面板 S 列必须严格 6 队、不重复显示 A1..A4：{post_board}"
+        );
+        assert!(
+            !s_lines.iter().any(|l| l.contains("\t16\t")),
+            "A1(16) 绝不能重复出现在 SAB 面板 S 列：{post_board}"
+        );
+        assert!(ctx.save_get_string("po_s_standings_bak_1000").is_none());
+        let _ = orig_s_standings;
+        assert_eq!(ctx.save_get_string("prize_paid_1000").as_deref(), Some("native"));
+        // 原生通道已武装：pay_prizes 不重复改 total_balance
+        assert_eq!(
+            ctx.team_get_json(16, "total_balance").as_deref(),
+            Some("5000000000"),
+            "原生发奖已武装时 pay_prizes 绝不能重复加 total_balance"
+        );
+    });
+}
+
+/// Phase 2 单测 1：全 18 队三轮+卡位赛统计无损合流（同时覆盖 Flat 与 ByTeam 两种外层 JSON 结构、
+/// 过滤 12 支挂名队、准确累加 16 字段与 `played_champion`/`champion_detail`）。
+#[test]
+fn phase2_stats_merge_supports_flat_and_by_team_and_filters_fillers() {
+    let fillers: HashSet<usize> = [40, 41].into_iter().collect();
+    let ath_team: HashMap<usize, usize> = [(100, 10), (200, 16), (900, 40)].into_iter().collect();
+
+    // 1) Flat 结构：选手 100 在 S 打了 10 局+卡位赛 5 局、在 A 打了 6 局；挂名队选手 900 应被剔除
+    let s_flat = r#"{"100":{"matches":15,"wins":11,"mvp":4,"kills":60,"deaths":20,"assists":90,"solo_kill":5,"solo_killed":1,"rating":123.0,"dealing":300000,"tanking":180000,"healing":20000,"gold":150000,"level":220,"played_champion":{"knight":10,"lancer":5},"champion_detail":{"knight":{"matches":10,"wins":8,"rating":85.0,"dealing":210000,"tanking":120000,"healing":15000}}},"900":{"matches":5,"wins":0,"mvp":0,"kills":1,"deaths":20,"assists":2,"solo_kill":0,"solo_killed":5,"rating":20.0,"dealing":10000,"tanking":10000,"healing":0,"gold":5000,"level":50,"played_champion":{},"champion_detail":{}}}"#;
+    let a_flat = r#"{"100":{"matches":6,"wins":4,"mvp":2,"kills":24,"deaths":8,"assists":36,"solo_kill":2,"solo_killed":0,"rating":49.2,"dealing":120000,"tanking":72000,"healing":8000,"gold":60000,"level":88,"played_champion":{"knight":6},"champion_detail":{"knight":{"matches":6,"wins":4,"rating":49.2,"dealing":120000,"tanking":72000,"healing":8000}}},"200":{"matches":20,"wins":14,"mvp":5,"kills":90,"deaths":30,"assists":110,"solo_kill":6,"solo_killed":2,"rating":166.0,"dealing":420000,"tanking":140000,"healing":10000,"gold":210000,"level":290,"played_champion":{"archer":14},"champion_detail":{"archer":{"matches":14,"wins":11,"rating":120.4,"dealing":310000,"tanking":90000,"healing":6000}}}}"#;
+    let b_flat = r#"{}"#;
+
+    let (json_flat, map_flat) =
+        merge_competition_statistics(s_flat, a_flat, b_flat, &fillers, &ath_team)
+            .expect("flat merge should succeed");
+    assert!(!map_flat.contains_key(&900), "挂名队选手必须剔除");
+    let (_, st100) = &map_flat[&100];
+    assert_eq!(st100.matches, 21);
+    assert_eq!(st100.wins, 15);
+    assert_eq!(st100.mvp, 6);
+    assert_eq!(st100.kills, 84);
+    assert_eq!(st100.played_champion.get("knight").copied(), Some(16));
+    assert_eq!(st100.signature_champion(), "knight");
+    assert!(map_flat.contains_key(&200), "A 组真队选手必须合流进 S.statistics");
+    let parsed_flat = jval_parse(&json_flat).expect("merged flat json must parse");
+    assert!(parsed_flat.get("100").is_some() && parsed_flat.get("200").is_some() && parsed_flat.get("900").is_none());
+
+    // 2) ByTeam 嵌套结构：保持 {"tid": {"aid": AthleteStatistics}} 外层不变
+    let s_nested = format!(r#"{{"10":{{"100":{}}},"40":{{"900":{}}}}}"#, jval_to_string(jval_parse(s_flat).unwrap().get("100").unwrap()), jval_to_string(jval_parse(s_flat).unwrap().get("900").unwrap()));
+    let a_nested = format!(r#"{{"10":{{"100":{}}},"16":{{"200":{}}}}}"#, jval_to_string(jval_parse(a_flat).unwrap().get("100").unwrap()), jval_to_string(jval_parse(a_flat).unwrap().get("200").unwrap()));
+    let (json_nested, map_nested) =
+        merge_competition_statistics(&s_nested, &a_nested, "{}", &fillers, &ath_team)
+            .expect("nested merge should succeed");
+    assert_eq!(map_nested[&100].1.matches, 21);
+    let pn = jval_parse(&json_nested).expect("merged nested json must parse");
+    assert!(pn.get("10").and_then(|t| t.get("100")).is_some());
+    assert!(pn.get("16").and_then(|t| t.get("200")).is_some());
+    assert!(pn.get("40").is_none(), "挂名队外层键必须剔除");
+}
+
+/// Phase 2 单测 2：KPL 分组含金量加权最佳阵容 + 资格门槛（杜绝 B 组虐菜抢一阵/常规赛MVP）+ 五大分路王专属指标。
+#[test]
+fn phase2_weighted_all_pro_lane_kings_and_mvp_enforce_sab_weights_and_gate() {
+    let mk_cand = |aid: usize,
+                   name: &str,
+                   tid: usize,
+                   lane: usize,
+                   tier_mult: f64,
+                   tier_tag: &str,
+                   eligible: bool,
+                   avg_r: f64,
+                   wins: i64,
+                   mvp: i64,
+                   kills: i64,
+                   assists: i64,
+                   solo: i64,
+                   dealing: f64,
+                   tanking: f64,
+                   champ: &str|
+     -> RegPlayerCand {
+        let mut cd = HashMap::new();
+        cd.insert(
+            champ.to_string(),
+            ChampDet {
+                matches: 12,
+                wins: wins.min(12),
+                rating: avg_r * 12.0,
+                dealing,
+                tanking,
+                healing: 0.0,
+            },
+        );
+        let mut pc = HashMap::new();
+        pc.insert(champ.to_string(), 12);
+        RegPlayerCand {
+            aid,
+            name: name.into(),
+            tid,
+            team_name: format!("队{tid}"),
+            lane,
+            age: 20,
+            stat: AthStat {
+                matches: 24,
+                wins,
+                mvp,
+                kills,
+                deaths: 40,
+                assists,
+                solo_kill: solo,
+                solo_killed: 2,
+                rating: avg_r * 24.0,
+                dealing: dealing * 24.0,
+                tanking: tanking * 24.0,
+                healing: 2000.0 * 24.0,
+                gold: 11000.0 * 24.0,
+                level: 14.0 * 24.0,
+                played_champion: pc,
+                champion_detail: cd,
+                dealing_is_float: false,
+                gold_is_float: false,
+                level_is_float: false,
+            },
+            tier_mult,
+            tier_tag: tier_tag.into(),
+            eligible_top: eligible,
+        }
+    };
+
+    let cands = vec![
+        // 对抗路：B 组刷分怪均分 9.2，但无 S/季后赛资格；S 组轩染均分 8.3 高承伤高单杀
+        mk_cand(1, "B组刷子", 25, 0, 0.85, "B", false, 9.2, 20, 9, 100, 120, 2, 18000.0, 20000.0, "fighter"),
+        mk_cand(2, "轩染", 10, 0, 1.15, "S", true, 8.3, 18, 6, 90, 140, 14, 21000.0, 34000.0, "knight"),
+        mk_cand(3, "清清", 11, 0, 1.00, "A", true, 8.0, 15, 4, 80, 130, 8, 19000.0, 29000.0, "lancer"),
+        // 打野
+        mk_cand(4, "钟意", 10, 1, 1.15, "S", true, 8.6, 19, 10, 140, 190, 6, 22000.0, 20000.0, "assassin"),
+        // 中路
+        mk_cand(5, "长生", 10, 2, 1.15, "S", true, 8.5, 19, 7, 130, 170, 5, 31000.0, 12000.0, "mage"),
+        // 发育路
+        mk_cand(6, "一诺", 10, 3, 1.15, "S", true, 8.4, 19, 6, 165, 110, 4, 34000.0, 11000.0, "archer"),
+        // 游走
+        mk_cand(7, "大帅", 10, 4, 1.15, "S", true, 8.2, 19, 4, 25, 310, 0, 9000.0, 31000.0, "priest"),
+    ];
+
+    let out = compute_regular_honors_pure(&cands);
+    let top1 = out
+        .all_pro
+        .iter()
+        .find(|p| p.lane == 0 && p.tier == 1)
+        .expect("Top 1st team must exist");
+    assert_eq!(top1.name, "轩染", "B 组无资格刷分怪绝不能抢走最佳一阵");
+    assert_eq!(out.mvp_top3[0].name, "钟意", "S 组高评分高 MVP 应夺常规赛 MVP，B 组刷分怪被门槛拦截");
+    assert_eq!(out.lane_kings.len(), 5, "五大分路王必须齐全");
+    assert_eq!(out.lane_kings[0].name, "轩染");
+    assert_eq!(out.lane_kings[0].champ, "knight");
+    assert_eq!(out.lane_kings[1].name, "钟意");
+    assert_eq!(out.lane_kings[3].name, "一诺");
+    assert_eq!(out.lane_kings[4].name, "大帅");
+}
+
+/// Phase 2 + Phase 3 端到端单测：屏蔽 A/B 假最佳阵容、18 队合流写入 `S.statistics`/`S.all_pro`
+/// + `Athlete.career_awards` 去重、全 15 场季后赛 `MatchReplay` 评季后赛 MVP / FMVP 招牌英雄 /
+/// 最佳新秀 / 黑马战队 / 玩家最佳主教练、国际杯 FMVP、年度荣耀盛典与序列化往返。
+#[test]
+fn phase2_and_phase3_honors_pipeline_and_gala_roundtrip() {
+    let mut fs = FakeServer::default();
+    let real_names = [
+        "成都AG超玩会", "重庆狼队", "北京WB", "广州TTG", "佛山DRG", "苏州KSG",
+        "济南RW侠", "上海EDG.M", "南通Hero久竞", "深圳DYG", "北京JDG", "杭州LGD.NBW",
+        "长沙TES.A", "武汉eStarPro", "西安WE", "桐乡情久", "上海RNG.M", "深圳KLG",
+    ];
+    for (i, n) in real_names.iter().enumerate() {
+        let lid = if i < 6 { 1 } else if i < 12 { 2 } else { 3 };
+        let mgr = if i == 6 { "我的玩家教练" } else { "AI教练" };
+        fs.add_record(
+            RecordKindV1::Team,
+            10 + i,
+            &[
+                ("name", format!("\"{n}\"").as_str()),
+                ("league_id", lid.to_string().as_str()),
+                ("manager_name", format!("\"{mgr}\"").as_str()),
+            ],
+        );
+    }
+    fs.player_teams.insert(0, 16); // 玩家执教 A1 济南RW侠(16)！
+    for (lid, nm, cid) in [(1, "TACC", 101), (2, "TACC2", 102), (3, "TACJ", 103)] {
+        fs.add_record(
+            RecordKindV1::League,
+            lid,
+            &[
+                ("name", format!("\"{nm}\"").as_str()),
+                ("region_id", if lid == 3 { "5" } else { "1" }),
+                ("competitions", format!("[{cid}]").as_str()),
+            ],
+        );
+    }
+
+    // 为 S1(10) 与 A1(16) 创建各 5 名首发选手（按 FakeServer 精确点路径写入）
+    let s_names = ["轩染", "钟意", "长生", "一诺", "大帅"];
+    let a_names = ["归期", "今屿", "挽墨", "小俞", "梦溪"];
+    for l in 0..5 {
+        let s_top = if l == 0 { "90" } else { "30" };
+        let s_jg = if l == 1 { "90" } else { "30" };
+        let s_mid = if l == 2 { "90" } else { "30" };
+        let s_bot = if l == 3 { "90" } else { "30" };
+        let s_sup = if l == 4 { "90" } else { "30" };
+        fs.add_record(
+            RecordKindV1::Athlete,
+            100 + l,
+            &[
+                ("name", format!("\"{}\"", s_names[l]).as_str()),
+                ("age", if l == 0 { "18" } else { "22" }),
+                ("contract.InContract.team_id", "10"),
+                ("stat.top", s_top),
+                ("stat.jungle", s_jg),
+                ("stat.mid", s_mid),
+                ("stat.bottom", s_bot),
+                ("stat.support", s_sup),
+                ("career_awards", "[]"),
+            ],
+        );
+        fs.add_record(
+            RecordKindV1::Athlete,
+            200 + l,
+            &[
+                ("name", format!("\"{}\"", a_names[l]).as_str()),
+                ("age", if l == 3 { "18" } else { "21" }),
+                ("contract.InContract.team_id", "16"),
+                ("stat.top", s_top),
+                ("stat.jungle", s_jg),
+                ("stat.mid", s_mid),
+                ("stat.bottom", s_bot),
+                ("stat.support", s_sup),
+                ("career_awards", "[]"),
+            ],
+        );
+    }
+
+    // 常规赛 3×45 场全完赛
+    let mut mk_rr = |base: usize, t1: usize, t2: usize| -> String {
+        let mut ids = Vec::new();
+        for i in 0..45 {
+            let mid = base + i;
+            ids.push(mid.to_string());
+            fs.add_record(
+                RecordKindV1::Match,
+                mid,
+                &[
+                    ("date", "\"2026-04-12T17:00:00\""),
+                    ("team1", format!("{{\"Normal\":{t1}}}").as_str()),
+                    ("team2", format!("{{\"Normal\":{t2}}}").as_str()),
+                    ("running_state", format!("{{\"End\":{{\"winner\":{t1},\"team1_score\":3,\"team2_score\":1}}}}").as_str()),
+                ],
+            );
+        }
+        format!("[{}]", ids.join(","))
+    };
+    let s_rr = mk_rr(1000, 10, 11);
+    let a_rr = mk_rr(2000, 16, 17);
+    let b_rr = mk_rr(3000, 22, 23);
+
+    // 构造 S/A 容器常规赛 statistics（Flat 结构）
+    let mut s_stats = Vec::new();
+    let mut a_stats = Vec::new();
+    for l in 0..5 {
+        let ch = ["knight", "assassin", "mage", "archer", "priest"][l];
+        s_stats.push(format!(
+            "\"{}\":{{\"matches\":20,\"wins\":16,\"mvp\":{},\"kills\":90,\"deaths\":30,\"assists\":120,\"solo_kill\":6,\"solo_killed\":1,\"rating\":168.0,\"dealing\":500000,\"tanking\":400000,\"healing\":40000,\"gold\":200000,\"level\":280,\"played_champion\":{{\"{ch}\":14}},\"champion_detail\":{{\"{ch}\":{{\"matches\":14,\"wins\":11,\"rating\":118.0,\"dealing\":350000,\"tanking\":260000,\"healing\":20000}}}}}}",
+            100 + l,
+            if l == 1 { 8 } else { 3 }
+        ));
+        a_stats.push(format!(
+            "\"{}\":{{\"matches\":20,\"wins\":14,\"mvp\":{},\"kills\":80,\"deaths\":32,\"assists\":110,\"solo_kill\":4,\"solo_killed\":2,\"rating\":160.0,\"dealing\":460000,\"tanking\":360000,\"healing\":35000,\"gold\":190000,\"level\":270,\"played_champion\":{{\"{ch}\":12}},\"champion_detail\":{{\"{ch}\":{{\"matches\":12,\"wins\":9,\"rating\":98.0,\"dealing\":280000,\"tanking\":210000,\"healing\":18000}}}}}}",
+            200 + l,
+            if l == 3 { 7 } else { 2 }
+        ));
+    }
+    let s_stat_json = format!("{{{}}}", s_stats.join(","));
+    let a_stat_json = format!("{{{}}}", a_stats.join(","));
+
+    let st_json = |base: usize| {
+        let body = (0..6)
+            .map(|i| format!("\"{}\":{{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":{i},\"set_lose\":0,\"set_win\":{},\"win\":{}}}", base + i, (5 - i) * 3, 5 - i))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{{body}}}")
+    };
+    let s_po: Vec<usize> = (5000..5008).collect();
+    let a_po: Vec<usize> = (5100..5108).collect();
+    let po_mids: Vec<usize> = (0..8).flat_map(|k| [s_po[k], a_po[k]]).collect();
+
+    // 15 场季后赛全部完赛（玩家执教的 A1 济南RW侠 16 一路黑马 4:2 夺冠，小俞 203 荣膺总决赛 FMVP + 招牌 archer！）
+    let mut set_po = |slot: usize, t1: usize, t2: usize, w: usize, replays: &str| {
+        fs.add_record(
+            RecordKindV1::Match,
+            po_mids[slot],
+            &[
+                ("date", "\"2026-04-23T19:00:00\""),
+                ("team1", format!("{{\"Normal\":{t1}}}").as_str()),
+                ("team2", format!("{{\"Normal\":{t2}}}").as_str()),
+                ("running_state", format!("{{\"End\":{{\"winner\":{w},\"team1_score\":4,\"team2_score\":2}}}}").as_str()),
+                ("replays", replays),
+            ],
+        );
+    };
+    set_po(0, 10, 13, 10, "[]");
+    set_po(1, 16, 19, 16, "[9001]"); // A 组败者组场次带回放！
+    set_po(2, 11, 12, 11, "[]");
+    set_po(3, 17, 18, 17, "[]");
+    set_po(4, 14, 16, 16, "[]");
+    set_po(5, 15, 17, 15, "[]");
+    set_po(6, 10, 11, 10, "[]");
+    set_po(7, 19, 18, 18, "[]");
+    set_po(8, 13, 16, 16, "[]");
+    set_po(9, 12, 15, 12, "[]");
+    set_po(10, 16, 12, 16, "[]");
+    set_po(11, 14, 17, 14, "[]");
+    set_po(12, 16, 11, 16, "[]");
+    set_po(13, 13, 15, 15, "[]");
+    set_po(14, 16, 10, 16, "[9002]"); // 总决赛带回放！
+
+    // 两份 MatchReplay（败者组 9001 + 总决赛 9002）：小俞(203) 连续爆 C 拿走 FMVP + 季后赛 MVP
+    let replay_json = r#"{"blue_team_id":16,"red_team_id":10,"blue_team_win":true,"blue_team":[{"athlete_id":203,"position":"Bottom","champion":"archer","statistics":{"kills":11,"deaths":1,"assists":8,"rating":9.6,"dealing":42000,"mvp":1}},{"athlete_id":200,"position":"Top","champion":"knight","statistics":{"kills":3,"deaths":2,"assists":9,"rating":7.8,"dealing":20000,"mvp":0}}],"red_team":[{"athlete_id":101,"position":"Jungle","champion":"assassin","statistics":{"kills":5,"deaths":4,"assists":4,"rating":7.4,"dealing":25000,"mvp":0}}]}"#;
+    fs.add_record(RecordKindV1::MatchReplay, 9001, &[("", replay_json)]);
+    fs.add_record(RecordKindV1::MatchReplay, 9002, &[("", replay_json)]);
+
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        101,
+        &[
+            ("league_type", "\"Spring\""),
+            ("finalized", "false"),
+            ("matches", s_rr.as_str()),
+            ("playoffs", "[5000,5001,5002,5003,5004,5005,5006,5007]"),
+            ("standings", st_json(10).as_str()),
+            ("statistics", s_stat_json.as_str()),
+            ("all_pro", "null"),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        102,
+        &[
+            ("league_type", "\"Spring\""),
+            ("finalized", "false"),
+            ("matches", a_rr.as_str()),
+            ("playoffs", "[5100,5101,5102,5103,5104,5105,5106]"),
+            ("standings", st_json(16).as_str()),
+            ("statistics", a_stat_json.as_str()),
+            ("all_pro", "null"),
+        ],
+    );
+    fs.add_record(
+        RecordKindV1::LeagueCompetition,
+        103,
+        &[
+            ("league_type", "\"Spring\""),
+            ("finalized", "false"),
+            ("matches", b_rr.as_str()),
+            ("playoffs", "[]"),
+            ("standings", st_json(22).as_str()),
+            ("statistics", "{}"),
+            ("all_pro", "null"),
+        ],
+    );
+    fs.set_save("po_sids_1000", "5000,5001,5002,5003,5004,5005,5006,5007");
+    fs.set_save("po_aids_1000", "5100,5101,5102,5103,5104,5105,5106,5107");
+    fs.set_save("po_s_1000", "10,11,12,13,14,15");
+    fs.set_save("po_a_1000", "16,17,18,19,20,21");
+    fs.set_save("rr_rank_3000_2", "16,22,23,24,25,26"); // 16 在第 2 轮还在 B 组 → 超级黑马！
+
+    // 同步建一届已完结的 2026 年度总决赛，测试国际杯 FMVP + 2026 年度荣耀盛典
+    fs.add_record(
+        RecordKindV1::Tournament,
+        9,
+        &[("name", "\"Champions\""), ("competitions", "[901]")],
+    );
+    let mut ko_ids = Vec::new();
+    for k in 0..7 {
+        let mid = 8000 + k;
+        ko_ids.push(mid.to_string());
+        fs.add_record(
+            RecordKindV1::Match,
+            mid,
+            &[
+                ("date", format!("\"2026-12-2{}T19:00:00\"", k + 1).as_str()),
+                ("team1", "{\"Normal\":16}"),
+                ("team2", "{\"Normal\":10}"),
+                ("running_state", "{\"End\":{\"winner\":16,\"team1_score\":4,\"team2_score\":1}}"),
+                ("replays", if k == 6 { "[9002]" } else { "[]" }),
+            ],
+        );
+    }
+    fs.add_record(
+        RecordKindV1::TournamentCompetition,
+        901,
+        &[
+            ("finalized", "true"),
+            ("tournament_matches", format!("[{}]", ko_ids.join(",")).as_str()),
+        ],
+    );
+
+    fs.with_ctx(|ctx| {
+        played_cache_full_reset();
+        cache_clear();
+        // 1) 占位保护 A/B/S
+        guard_kpl_all_pro(ctx);
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::LeagueCompetition, 102, "all_pro").as_deref(),
+            Some(ALL_PRO_SENTINEL),
+            "A 组必须写入空 all_pro 占位屏蔽假最佳阵容"
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::LeagueCompetition, 103, "all_pro").as_deref(),
+            Some(ALL_PRO_SENTINEL),
+            "B 组必须写入空 all_pro 占位屏蔽假最佳阵容"
+        );
+
+        // 2) 运行全套荣誉管线（常规赛合流 + 季后赛荣誉 + 年总与年度荣耀盛典）
+        maybe_run_kpl_honors(ctx);
+
+        // 验证 S.statistics 包含 A 组选手 203
+        let merged_s = ctx
+            .record_get_json(RecordKindV1::LeagueCompetition, 101, "statistics")
+            .unwrap();
+        assert!(merged_s.contains("\"203\""), "A 组真队选手必须合流进 S.statistics");
+        // 验证 S.all_pro 写入了 KPL 最佳阵容且 career_awards 已写入（再次调用不重复）
+        let s_ap = ctx
+            .record_get_json(RecordKindV1::LeagueCompetition, 101, "all_pro")
+            .unwrap();
+        assert!(s_ap.contains("\"athlete_id\":101"));
+        let ca_before = ctx.athlete_get_json(101, "career_awards").unwrap();
+        assert!(ca_before.contains("\"AllProFirst\""));
+        let wrote_dup = push_athlete_league_award(ctx, 101, 2026, 1, "Spring", 101, "AllProFirst", 999);
+        assert!(!wrote_dup, "career_awards 写入必须按 (year, cid, category) 严格去重");
+
+        // 验证荣誉总表包含：Spring 完整荣誉 + Champions 杯赛 + 2026 年度荣耀盛典
+        let board = ctx.save_get_string(HONOR_BOARD_KEY).unwrap();
+        let evs = HonorEvent::parse_all(&board);
+        let split = evs.iter().find(|e| e.kind == "split").expect("split honor must exist");
+        assert_eq!(split.stage, "final");
+        assert_eq!(split.champ_name, "济南RW侠");
+        assert_eq!(split.fmvp_name, "小俞");
+        assert_eq!(split.fmvp_champ, "archer", "FMVP 招牌英雄必须准确提取");
+        assert_eq!(split.po_mvp_name, "小俞");
+        assert_eq!(split.darkhorse_team, "济南RW侠", "B组逆袭夺冠必须当选最佳突破战队");
+        assert_eq!(split.coach_name, "我的玩家教练");
+        assert!(split.coach_is_player, "玩家执教夺冠必须标记 coach_is_player=true");
+        assert_eq!(split.lane_kings.len(), 5);
+
+        let cup = evs.iter().find(|e| e.kind == "cup").expect("Champions cup honor must exist");
+        assert_eq!(cup.fmvp_name, "小俞");
+        assert_eq!(cup.fmvp_champ, "archer");
+
+        let ann = evs.iter().find(|e| e.kind == "annual").expect("2026 annual gala must exist");
+        assert_eq!(ann.year, 2026);
+        assert_eq!(ann.darkhorse_team, "济南RW侠", "年度最佳俱乐部应归属双冠王济南RW侠");
+        assert!(!ann.reg_mvp_name.is_empty(), "年度最佳选手必须产出");
+
+        // 验证盛典待看队列与已看清除
+        let pending = ctx.save_get_string(GALA_PENDING_KEY).expect("gala pending must be queued");
+        assert_eq!(pending, "annual:2026");
+        mark_gala_seen(ctx, &pending);
+        assert!(ctx.save_get_string(GALA_PENDING_KEY).is_none());
+        queue_gala_if_unseen(ctx, &pending);
+        assert!(ctx.save_get_string(GALA_PENDING_KEY).is_none(), "已看过的盛典绝不重复弹窗");
+    });
+}
+
+#[test]
+fn phase3_gala_slides_and_honors_ui_layout_are_valid() {
+    // 1) 荣誉殿堂页签子块必须严格落在 1568×872 内，分路王与最佳阵容子卡落在 812×364 内
+    let hon = po_parse_node(&hon_page_src()).expect("hon_page_src parses");
+    let (_, _, pw, ph) = layout_of(&hon.src);
+    assert_eq!((pw, ph), (1568.0, 872.0));
+    for kid in &hon.kids {
+        let (x, y, w, h) = layout_of(&kid.src);
+        assert!(
+            x + w <= pw + 0.5 && y + h <= ph + 0.5,
+            "#hon.{} 越界：({x},{y},{w},{h}) > ({pw},{ph})",
+            kid.name
+        );
+    }
+    for box_name in ["lk_box", "ap_box"] {
+        let bx = hon
+            .kids
+            .iter()
+            .find(|k| k.name == box_name)
+            .unwrap_or_else(|| panic!("#hon 缺 #{box_name}"));
+        let (_, _, bw, bh) = layout_of(&bx.src);
+        for kid in &bx.kids {
+            let (x, y, w, h) = layout_of(&kid.src);
+            assert!(
+                x + w <= bw + 0.5 && y + h <= bh + 0.5,
+                "#{box_name}.{} 越界：({x},{y},{w},{h}) > ({bw},{bh})",
+                kid.name
+            );
+        }
+    }
+
+    // 2) 全屏颁奖盛典 5 路网格卡必须落在 #grid5 (1520×460) 内
+    let gala = po_parse_node(&gala_stage_src()).expect("gala_stage_src parses");
+    let grid5 = gala
+        .kids
+        .iter()
+        .find(|k| k.name == "grid5")
+        .expect("gala_stage_src 缺 #grid5");
+    let (_, _, gw, gh) = layout_of(&grid5.src);
+    for lane in 0..5 {
+        let card = grid5
+            .kids
+            .iter()
+            .find(|k| k.name == format!("g{lane}"))
+            .unwrap_or_else(|| panic!("#grid5 缺 #g{lane}"));
+        let (x, y, w, h) = layout_of(&card.src);
+        assert!(
+            x + w <= gw + 0.5 && y + h <= gh + 0.5,
+            "#grid5.g{lane} 越界：({x},{y},{w},{h}) > ({gw},{gh})"
+        );
+    }
+
+    // 3) 赛季盛典剧本生成：开幕 + 五大分路王 + 最佳一阵 + 特别荣誉(含玩家教练祝贺) + 常规赛MVP + 季后赛MVP + 压轴总冠军&FMVP
+    let mut split_ev = HonorEvent::default();
+    split_ev.id = "split:2026:Spring:101".into();
+    split_ev.kind = "split".into();
+    split_ev.stage = "final".into();
+    split_ev.year = 2026;
+    split_ev.title = "2026 KPL 春季赛".into();
+    split_ev.champ_tid = 10;
+    split_ev.champ_name = "成都AG超玩会".into();
+    split_ev.runner_name = "重庆狼队".into();
+    split_ev.final_score = "4-2".into();
+    split_ev.fmvp_name = "一诺".into();
+    split_ev.fmvp_team = "成都AG超玩会".into();
+    split_ev.fmvp_champ = "archer".into();
+    split_ev.fmvp_stat = "总决赛 6局 · 均分 9.20 · KDA 8.5".into();
+    split_ev.po_mvp_name = "一诺".into();
+    split_ev.po_mvp_team = "成都AG超玩会".into();
+    split_ev.po_mvp_stat = "季后赛 15场 · 均分 8.80".into();
+    split_ev.reg_mvp_name = "钟意".into();
+    split_ev.reg_mvp_team = "成都AG超玩会".into();
+    split_ev.reg_mvp_stat = "常规赛均分 8.65 · 80%胜".into();
+    split_ev.reg_mvp_top3 = "1.钟意(96分) / 2.一诺(92分) / 3.轩染(89分)".into();
+    split_ev.rookie_name = "新星".into();
+    split_ev.rookie_team = "济南RW侠".into();
+    split_ev.darkhorse_team = "济南RW侠".into();
+    split_ev.darkhorse_note = "B组逆袭杀入四强".into();
+    split_ev.coach_name = "玩家主帅".into();
+    split_ev.coach_team = "成都AG超玩会".into();
+    split_ev.coach_is_player = true;
+    split_ev.coach_note = "率队夺得2026 KPL 春季赛总冠军".into();
+    for lane in 0..5 {
+        split_ev.lane_kings.push((
+            lane,
+            format!("分路王{lane}"),
+            10,
+            "成都AG超玩会".into(),
+            "S".into(),
+            "hero".into(),
+            "均分8.5".into(),
+        ));
+        split_ev.all_pro.push((
+            1,
+            lane,
+            format!("一阵{lane}"),
+            10,
+            "成都AG超玩会".into(),
+            "S".into(),
+            92,
+            850,
+            80,
+        ));
+    }
+    let split_slides = build_gala_slides(&split_ev);
+    assert_eq!(split_slides.len(), 7, "完整赛季盛典应包含 7 幕");
+    assert!(split_slides[0].is_opening);
+    assert_eq!(split_slides[1].grid.len(), 5, "第 2 幕应展示五大分路王");
+    assert_eq!(split_slides[2].grid.len(), 5, "第 3 幕应展示 KPL 最佳一阵 5 人");
+    assert!(
+        split_slides[3].speech.contains("特别祝贺您"),
+        "玩家教练当选最佳主教练时主持词应含专属祝贺"
+    );
+    let finale = split_slides.last().unwrap();
+    assert!(finale.is_finale);
+    assert_eq!(finale.sfx, GalaSfxKind::FinaleFirework);
+    assert_eq!(finale.champ, "archer");
+
+    // 4) 国际杯盛典（2 幕）与年度荣耀盛典（5 幕）
+    let mut cup_ev = HonorEvent::default();
+    cup_ev.id = "cup:2026:Masters:50".into();
+    cup_ev.kind = "cup".into();
+    cup_ev.title = "2026 世界冠军杯".into();
+    cup_ev.champ_name = "成都AG超玩会".into();
+    cup_ev.runner_name = "T1".into();
+    cup_ev.final_score = "4-1".into();
+    cup_ev.fmvp_name = "一诺".into();
+    cup_ev.fmvp_champ = "archer".into();
+    let cup_slides = build_gala_slides(&cup_ev);
+    assert_eq!(cup_slides.len(), 2);
+    assert!(cup_slides[1].is_finale);
+
+    let mut ann_ev = HonorEvent::default();
+    ann_ev.id = "annual:2026".into();
+    ann_ev.kind = "annual".into();
+    ann_ev.year = 2026;
+    ann_ev.title = "2026 KPL 年度荣耀盛典".into();
+    ann_ev.champ_name = "成都AG超玩会".into();
+    ann_ev.runner_name = "重庆狼队".into();
+    ann_ev.final_score = "4-3".into();
+    ann_ev.fmvp_name = "一诺".into();
+    ann_ev.darkhorse_team = "成都AG超玩会".into();
+    ann_ev.rookie_name = "新星".into();
+    ann_ev.rookie_team = "济南RW侠".into();
+    ann_ev.reg_mvp_name = "钟意".into();
+    ann_ev.reg_mvp_team = "成都AG超玩会".into();
+    for lane in 0..5 {
+        ann_ev.all_pro.push((
+            1,
+            lane,
+            format!("年度一阵{lane}"),
+            10,
+            "成都AG超玩会".into(),
+            "S".into(),
+            95,
+            880,
+            82,
+        ));
+    }
+    let ann_slides = build_gala_slides(&ann_ev);
+    assert_eq!(ann_slides.len(), 5, "年度荣耀盛典应包含 5 幕");
+    assert!(ann_slides[4].is_finale);
+    assert_eq!(ann_slides[4].sfx, GalaSfxKind::FinaleFirework);
+}
+
+// ============================ v2.4.0 单元测试（大一统 / 零假冠 / 语言 / 单排 / 新闻 / 训练赛 / 面板） ============================
+
+/// v2.4.0 单测 1：`unify_cn_region` 将 S/A/B（TACC/TACC2/TACJ）统一并入 region 1、div 0，
+/// 同时保留 K甲（TACJ2）独立守住 region 5、div 0（防引擎国际种子计算 panic），且 `team_is_cn` 双向覆盖。
+#[test]
+fn v240_unify_cn_region_puts_sab_in_region1_and_keeps_kgl_in_region5_div0() {
+    let mut fs = FakeServer::default();
+    fs.add_record(RecordKindV1::League, 1, &[("name", "\"TACC\""), ("region_id", "1"), ("division", "0")]);
+    fs.add_record(RecordKindV1::League, 2, &[("name", "\"TACC2\""), ("region_id", "1"), ("division", "1")]);
+    fs.add_record(RecordKindV1::League, 3, &[("name", "\"TACJ\""), ("region_id", "5"), ("division", "0")]);
+    fs.add_record(RecordKindV1::League, 4, &[("name", "\"TACJ2\""), ("region_id", "5"), ("division", "1")]);
+    fs.add_record(RecordKindV1::Team, 10, &[("name", "\"成都AG超玩会\""), ("league_id", "1")]);
+    fs.add_record(RecordKindV1::Team, 20, &[("name", "\"杭州LGD.NBW\""), ("league_id", "3")]);
+    fs.add_record(RecordKindV1::Team, 30, &[("name", "\"镇江VTG\""), ("league_id", "4")]);
+
+    fs.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        unify_cn_region(ctx);
+        assert_eq!(ctx.record_get_json(RecordKindV1::League, 1, "region_id").as_deref(), Some("1"));
+        assert_eq!(ctx.record_get_json(RecordKindV1::League, 2, "region_id").as_deref(), Some("1"));
+        assert_eq!(ctx.record_get_json(RecordKindV1::League, 3, "region_id").as_deref(), Some("1"));
+        assert_eq!(ctx.record_get_json(RecordKindV1::League, 4, "region_id").as_deref(), Some("5"));
+        for lid in [1, 2, 3, 4] {
+            assert_eq!(ctx.record_get_json(RecordKindV1::League, lid, "division").as_deref(), Some("0"));
+        }
+        cache_clear();
+        assert_eq!(team_region(ctx, 20), Some(1), "B 组球队必须归属中国 region 1");
+        assert_eq!(team_region(ctx, 30), Some(5), "K甲 球队独立归属 region 5");
+        assert!(team_is_cn(ctx, 10) && team_is_cn(ctx, 20) && team_is_cn(ctx, 30));
+    });
+}
+
+/// v2.4.0 单测 2：`sync_cn_languages` 对选手（含历史快照与训练经验）和职员做 `"1"` ↔ `"5"` 双向取 max，
+/// 严禁给纯外援白送中文。
+#[test]
+fn v240_sync_cn_languages_mirrors_cn_and_spares_pure_foreigners() {
+    // 纯函数边界验证
+    assert_eq!(mirror_cn_lang_json(r#"{"0":100}"#), None, "纯外援绝不能白送中文");
+    assert_eq!(
+        mirror_cn_lang_json(r#"{"5":100}"#).as_deref(),
+        Some(r#"{"1":100,"5":100}"#)
+    );
+    assert_eq!(
+        mirror_cn_lang_json(r#"{"0":100,"1":70,"5":40}"#).as_deref(),
+        Some(r#"{"0":100,"1":70,"5":70}"#)
+    );
+    assert_eq!(mirror_cn_lang_json(r#"{"1":100,"5":100}"#), None, "已同步必须幂等返回 None");
+
+    let mut fs = FakeServer::default();
+    fs.add_record(RecordKindV1::League, 3, &[("name", "\"TACJ\""), ("region_id", "1")]);
+    fs.add_record(RecordKindV1::Team, 20, &[("name", "\"上海RNG.M\""), ("league_id", "3")]);
+    // 选手 1：旧 B 组本土（只有 "5":100）
+    fs.add_record(
+        RecordKindV1::Athlete,
+        1,
+        &[
+            ("stat.language", r#"{"5":100}"#),
+            ("initial_stat.language", r#"{"5":100}"#),
+            ("prev_week_stat.language", r#"{"5":100}"#),
+            ("prev_month_stat.language", r#"{"5":100}"#),
+            ("prev_year_stat.language", r#"{"5":100}"#),
+            ("training_exp.language_by_region", r#"{"5":250}"#),
+        ],
+    );
+    // 选手 2：纯韩国外援（仅 "0":100）
+    fs.add_record(
+        RecordKindV1::Athlete,
+        2,
+        &[
+            ("stat.language", r#"{"0":100}"#),
+            ("training_exp.language_by_region", r#"{"0":0}"#),
+        ],
+    );
+    // 职员 1：map 格式；职员 2：标量 5 且在 KPL 队
+    fs.add_record(RecordKindV1::Staff, 1, &[("language", r#"{"5":100}"#)]);
+    fs.add_record(
+        RecordKindV1::Staff,
+        2,
+        &[("language", "5"), ("contract.InContract.team_id", "20")],
+    );
+
+    fs.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        sync_cn_languages(ctx);
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::Athlete, 1, "stat.language").as_deref(),
+            Some(r#"{"1":100,"5":100}"#)
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::Athlete, 1, "training_exp.language_by_region").as_deref(),
+            Some(r#"{"1":250,"5":250}"#)
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::Athlete, 2, "stat.language").as_deref(),
+            Some(r#"{"0":100}"#),
+            "纯外援不能被写入中文"
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::Staff, 1, "language").as_deref(),
+            Some(r#"{"1":100,"5":100}"#)
+        );
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::Staff, 2, "language").as_deref(),
+            Some("1")
+        );
+    });
+}
+
+/// v2.4.0 单测 3：`sync_cn_soloranks` 将原 B 组 KPL 选手的 region 5 单排分平滑继承至 region 1，
+/// 保持幂等且不碰 K甲（TACJ2）选手。
+#[test]
+fn v240_sync_cn_soloranks_merges_b_group_to_region1_and_spares_kgl() {
+    let mut fs = FakeServer::default();
+    fs.add_record(RecordKindV1::League, 3, &[("name", "\"TACJ\""), ("region_id", "1")]);
+    fs.add_record(RecordKindV1::League, 4, &[("name", "\"TACJ2\""), ("region_id", "5")]);
+    fs.add_record(RecordKindV1::Team, 20, &[("name", "\"杭州LGD.NBW\""), ("league_id", "3")]);
+    fs.add_record(RecordKindV1::Team, 30, &[("name", "\"镇江VTG\""), ("league_id", "4")]);
+    let b_sr = r#"[{"losses":10,"matches":[99],"past_seasons":[{"losses":12,"rating":1500,"wins":20,"year":2026}],"rating":1620,"region_id":5,"wins":18}]"#;
+    fs.add_record(
+        RecordKindV1::Athlete,
+        10,
+        &[("contract.InContract.team_id", "20"), ("soloranks", b_sr)],
+    );
+    fs.add_record(
+        RecordKindV1::Athlete,
+        11,
+        &[("contract.InContract.team_id", "30"), ("soloranks", b_sr)],
+    );
+
+    fs.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        sync_cn_soloranks(ctx);
+        let after_kpl = ctx
+            .record_get_json(RecordKindV1::Athlete, 10, "soloranks")
+            .unwrap();
+        let parsed = jval_parse(&after_kpl).unwrap();
+        let arr = parsed.as_arr().unwrap();
+        let r1 = arr
+            .iter()
+            .find(|e| e.get("region_id").and_then(JVal::as_i64) == Some(1))
+            .expect("B 组 KPL 选手应获得 region 1 单排条目");
+        assert_eq!(r1.get("rating").and_then(JVal::as_i64), Some(1620));
+        assert_eq!(r1.get("wins").and_then(JVal::as_i64), Some(18));
+        assert_eq!(r1.get("matches").and_then(JVal::as_arr).map(|v| v.len()), Some(0));
+        // 再次运行必须幂等
+        assert_eq!(merge_cn_soloranks_json(&after_kpl), None);
+        // K甲 选手保持原样
+        assert_eq!(
+            ctx.record_get_json(RecordKindV1::Athlete, 11, "soloranks").as_deref(),
+            Some(b_sr)
+        );
+    });
+}
+
+/// v2.4.0 单测 4：`cleanup_historical_fake_ab_awards` 清空老档已完赛 A/B 组 `playoffs`、
+/// 剔除 `TACC2`/`TACJ` 假 `career_awards`，同时保留真实 `TACC` 奖项。
+#[test]
+fn v240_cleanup_historical_fake_ab_awards_strips_ab_and_keeps_s() {
+    let mut fs = FakeServer::default();
+    fs.add_record(RecordKindV1::League, 1, &[("name", "\"TACC\""), ("region_id", "1"), ("competitions", "[101]")]);
+    fs.add_record(RecordKindV1::League, 2, &[("name", "\"TACC2\""), ("region_id", "1"), ("competitions", "[102]")]);
+    fs.add_record(RecordKindV1::League, 3, &[("name", "\"TACJ\""), ("region_id", "1"), ("competitions", "[103]")]);
+    fs.add_record(RecordKindV1::LeagueCompetition, 102, &[("finalized", "true"), ("playoffs", "[500,501]")]);
+    fs.add_record(RecordKindV1::LeagueCompetition, 103, &[("finalized", "true"), ("playoffs", "[600,601]")]);
+    let awards = r#"[{"category":"AllProFirst","fan_gain":0,"scope":{"League":{"competition_id":101,"league_id":1,"league_type":"Spring"}},"value":850,"year":2026},{"category":"PlayoffMvp","fan_gain":0,"scope":{"League":{"competition_id":102,"league_id":2,"league_type":"Spring"}},"value":810,"year":2026},{"category":"AllProFirst","fan_gain":0,"scope":{"League":{"competition_id":103,"league_id":3,"league_type":"Spring"}},"value":790,"year":2026}]"#;
+    fs.add_record(RecordKindV1::Athlete, 50, &[("career_awards", awards)]);
+
+    fs.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        cleanup_historical_fake_ab_awards(ctx);
+        assert_eq!(comp_playoff_ids(ctx, 102).as_deref(), Some(&[][..]));
+        assert_eq!(comp_playoff_ids(ctx, 103).as_deref(), Some(&[][..]));
+        let ca = ctx.athlete_get_json(50, "career_awards").unwrap();
+        let arr = jval_parse(&ca).unwrap();
+        assert_eq!(arr.as_arr().unwrap().len(), 1, "只应保留 TACC(1) 的真奖项：{ca}");
+        assert!(ca.contains("\"league_id\":1"));
+    });
+}
+
+/// v2.4.0 单测 5：方案 A 跨组公开新闻桥接 —— 验证白名单放行、私密邮件与周报/Meta 绝对拦截、
+/// 旧档首次只记基线不刷屏以及跨 tick 严格去重。
+#[test]
+fn v240_cross_group_news_bridge_whitelist_dedup_and_privacy_barrier() {
+    let s_news = r##"[
+      {"author":"KPL","date":"2026-05-03T12:00:00","is_archived":false,"is_favorite":false,"is_read":true,"is_sent":false,"title":"#asset/base/text/news?league_end.title","title_bind":{"Champion":"AG"},"ty":{"Simple":{"content":"x","content_bind":{}}}},
+      {"author":"Media","date":"2026-05-03T12:00:00","is_archived":false,"is_favorite":false,"is_read":false,"is_sent":false,"title":"#asset/base/text/news?awards_ceremony_report.title","title_bind":{},"ty":{"AwardsCeremonyReport":{"attended":true,"result":{}}}},
+      {"author":"Coach","date":"2026-05-03T12:00:00","is_archived":false,"is_favorite":false,"is_read":false,"is_sent":false,"title":"#asset/base/text/news?transfer_offer.title","title_bind":{},"ty":{"TransferOfferAskedForMyTeam":{"athlete_id":1}}},
+      {"author":"Analyst","date":"2026-05-03T12:00:00","is_archived":false,"is_favorite":false,"is_read":false,"is_sent":false,"title":"meta","title_bind":{},"ty":{"LeagueMetaReport":{"league_name":"TACC","positions":[]}}}
+    ]"##;
+    let kgl_news = r##"[
+      {"author":"Gossip","date":"2026-05-04T10:00:00","is_archived":false,"is_favorite":false,"is_read":false,"is_sent":false,"title":"gossip","title_bind":{},"ty":{"TransferGossip":{"athlete_id":77,"buy_team_id":30,"gossip":{},"variation":0}}},
+      {"author":"KGL","date":"2026-05-04T10:00:00","is_archived":false,"is_favorite":false,"is_read":false,"is_sent":false,"title":"#asset/base/text/news?league_end.title","title_bind":{"Champion":"VTG"},"ty":{"Simple":{"content":"kgl","content_bind":{}}}}
+    ]"##;
+
+    // 1) 非基线桥接：S 权威放行 league_end + AwardsCeremonyReport，屏蔽 TransferOffer + LeagueMetaReport；
+    //    K甲 放行 TransferGossip，但绝不放行 K甲 自己的 league_end（避免与 KPL 总冠军混淆）。
+    let mut seen: Vec<String> = Vec::new();
+    let (merged, added) = bridge_public_news_into("[]", &[(true, s_news), (false, kgl_news)], &mut seen, false, 8)
+        .expect("should bridge 3 public items");
+    assert_eq!(added, 3);
+    assert!(merged.contains("league_end.title"));
+    assert!(merged.contains("AwardsCeremonyReport"));
+    assert!(merged.contains("TransferGossip"));
+    assert!(!merged.contains("TransferOfferAskedForMyTeam"), "私密报价绝不可桥接");
+    assert!(!merged.contains("LeagueMetaReport"), "方案 A 绝不同步他组 Meta 报告");
+    assert!(!merged.contains("VTG"), "非 S 权威源的 league_end 绝不可桥接");
+
+    // 2) 再次运行（即使玩家删空收件箱）仍被 seen_fps 拦截去重
+    assert!(bridge_public_news_into("[]", &[(true, s_news), (false, kgl_news)], &mut seen, false, 8).is_none());
+
+    // 3) 旧档首次 baseline_only 只记录指纹，不往收件箱倾倒
+    let mut base_fps: Vec<String> = Vec::new();
+    assert!(bridge_public_news_into("[]", &[(true, s_news)], &mut base_fps, true, 8).is_none());
+    assert_eq!(base_fps.len(), 2);
+}
+
+/// v2.4.0 单测 6：挂名队训练赛邀约改写为当天无赛程冲突的跨组真实 KPL 战队，全忙则自动移除。
+#[test]
+fn v240_rewrite_practice_requests_replaces_fillers_with_free_cross_group_kpl_and_drops_when_busy() {
+    let mut fs = FakeServer::default();
+    fs.player_teams.insert(0, 10);
+    fs.add_record(RecordKindV1::League, 1, &[("name", "\"TACC\""), ("region_id", "1")]);
+    fs.add_record(RecordKindV1::League, 2, &[("name", "\"TACC2\""), ("region_id", "1")]);
+    fs.add_record(RecordKindV1::Team, 10, &[("name", "\"成都AG超玩会\""), ("league_id", "1")]);
+    fs.add_record(RecordKindV1::Team, 16, &[("name", "\"济南RW侠\""), ("league_id", "2")]);
+    fs.add_record(RecordKindV1::Team, 40, &[("name", "\"上海DSM\""), ("league_id", "1")]);
+    // 2026-03-10：16 无比赛；2026-03-11：16 有正式比赛（档期冲突）
+    fs.add_record(
+        RecordKindV1::Match,
+        900,
+        &[
+            ("date", "\"2026-03-11 19:00:00\""),
+            ("team1", "{\"Normal\":16}"),
+            ("team2", "{\"Normal\":99}"),
+        ],
+    );
+    let news = r##"[
+      {"author":"上海DSM","date":"2026-03-09T10:00:00","is_archived":false,"is_favorite":false,"is_read":false,"is_sent":false,"title":"#asset/base/text/news?practice_request.title","title_bind":{"Team":"上海DSM"},"ty":{"PracticeMatchRequest":{"match_date":"2026-03-10T14:00:00","requesting_team_id":40,"response_state":"Waiting"}}},
+      {"author":"上海DSM","date":"2026-03-09T10:00:00","is_archived":false,"is_favorite":false,"is_read":false,"is_sent":false,"title":"#asset/base/text/news?practice_request.title","title_bind":{"Team":"上海DSM"},"ty":{"PracticeMatchRequest":{"match_date":"2026-03-11T14:00:00","requesting_team_id":40,"response_state":"Waiting"}}},
+      {"author":"上海DSM","date":"2026-03-08T10:00:00","is_archived":false,"is_favorite":false,"is_read":true,"is_sent":false,"title":"#asset/base/text/news?practice_request.title","title_bind":{"Team":"上海DSM"},"ty":{"PracticeMatchRequest":{"match_date":"2026-03-09T14:00:00","requesting_team_id":40,"response_state":"Rejected"}}}
+    ]"##;
+    fs.add_record(RecordKindV1::Team, 10, &[("name", "\"成都AG超玩会\""), ("league_id", "1"), ("news", news)]);
+
+    fs.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        rewrite_kpl_practice_requests(ctx);
+        let after = ctx.record_get_json(RecordKindV1::Team, 10, "news").unwrap();
+        let arr = jval_parse(&after).unwrap();
+        let items = arr.as_arr().unwrap();
+        assert_eq!(items.len(), 2, "3/11 全忙的挂名队邀约应被移除，保留改写后的 3/10 与历史已拒 3/09");
+        let req0 = items[0].get("ty").unwrap().get("PracticeMatchRequest").unwrap();
+        assert_eq!(req0.get("requesting_team_id").and_then(JVal::as_i64), Some(16));
+        assert_eq!(
+            items[0].get("title_bind").unwrap().get("Team").and_then(JVal::as_str),
+            Some("济南RW侠")
+        );
+        assert_eq!(items[0].get("author").and_then(JVal::as_str), Some("济南RW侠"));
+        // 历史 Rejected 保持原样
+        let req1 = items[1].get("ty").unwrap().get("PracticeMatchRequest").unwrap();
+        assert_eq!(req1.get("response_state").and_then(JVal::as_str), Some("Rejected"));
+    });
+}
+
+/// v2.4.0 单测 7：`kpl_sab_board` `v2\t<round>` 协议与客户端第一轮「一组/二组/三组」列头/配色及 `rank.ui` 徽标。
+#[test]
+fn v240_sab_board_v2_round_protocol_and_client_round1_headers_colors_and_rank_badge() {
+    let (r1, rows1) = parse_sab_board("v2\t1\nS\t1\t10\t3\t0\t9\t2\nA\t3\t16\t2\t1\t7\t5\n");
+    assert_eq!(r1, 1);
+    assert_eq!(rows1.len(), 2);
+    assert_eq!(sab_tab_label(1), "常规赛分组");
+    assert_eq!(sab_col_headers(1), ["一组", "二组", "三组"]);
+    assert!(sab_sub_text(1).contains("1-2 名进 S 组"));
+    assert_eq!(sab_rank_color(1, "S", 2), "#37d5b3ff");
+    assert_eq!(sab_rank_color(1, "A", 3), "#60a5faff");
+    assert_eq!(sab_rank_color(1, "B", 5), "#6b7280ff");
+
+    // 第 2 轮卡位赛配色 + 第 3 轮季后赛出线配色 + 旧版 v1 向下兼容
+    assert_eq!(sab_tab_label(2), "常规赛 SAB");
+    assert_eq!(sab_col_headers(2), ["S 组", "A 组", "B 组"]);
+    assert_eq!(sab_rank_color(2, "S", 5), "#f59e0bff");
+    assert_eq!(sab_rank_color(2, "A", 2), "#f59e0bff");
+    assert_eq!(sab_rank_color(2, "A", 6), "#60a5faff");
+    assert_eq!(sab_rank_color(3, "S", 4), "#37d5b3ff");
+    assert_eq!(sab_rank_color(3, "A", 4), "#60a5faff");
+    assert_eq!(sab_rank_color(3, "A", 5), "#6b7280ff");
+    let (r_legacy, _) = parse_sab_board("v1\nS\t1\t10\t5\t0\t15\t0\n");
+    assert_eq!(r_legacy, 3, "旧版 v1 应平滑兼容为 round 3");
+
+    // `rank.ui` 中国页分组徽标源必须无注释且能干净解析
+    assert!(!RANK_BADGE_SRC.contains("//"), "RANK_BADGE_SRC 不允许包含 // 注释");
+    let node = po_parse_node(RANK_BADGE_SRC).expect("RANK_BADGE_SRC 必须可解析");
+    assert_eq!(node.name, "kpl_grp_badge");
+    assert_eq!(rank_group_badge_label(1, "S"), "KPL 第一轮 · 一组");
+    assert_eq!(rank_group_badge_label(1, "B"), "KPL 第一轮 · 三组");
+    assert_eq!(rank_group_badge_label(2, "A"), "KPL · A 组");
 }
