@@ -7,7 +7,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL 1조",
       "kplg2": "KPL 2조",
-      "kplg3": "KPL 3조"
+      "kplg3": "KPL 3조",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL 플레이오프",
@@ -15,12 +16,17 @@
     },
     "region": [
       "한국",
-      "CN1",
+      "중국",
       "유럽",
       "북미",
       "남미",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "en": {
     "league": {
@@ -30,7 +36,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Group 1",
       "kplg2": "KPL Group 2",
-      "kplg3": "KPL Group 3"
+      "kplg3": "KPL Group 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league": "{League} League",
@@ -44,11 +51,11 @@
     },
     "region": [
       "Korea",
-      "CN1",
+      "China",
       "Europe",
       "North America",
       "South America",
-      "CN2"
+      "KGL"
     ],
     "tournament": {
       "masters": "World Challenger Cup",
@@ -99,7 +106,7 @@
         "europe": "Europe",
         "na": "NA",
         "sa": "SA",
-        "japan": "Japan"
+        "japan": "KGL"
       },
       "sub": {
         "div1_spring": "D1 Spring Regular",
@@ -174,6 +181,14 @@
         "S": "Grade S"
       },
       "rival_heat": "Heat {Heat}"
+    },
+    "all_pro": {
+      "criteria": "KPL All-Pro (1st/2nd/3rd Team) is weighted across all 18 clubs over 3 regular-season rounds & card matches (S×1.15 / A×1.00 / B×0.85). See Home -> KPL Dashboard -> Hall of Fame for Five Lane Kings, Playoff MVP & Finals FMVP."
+    },
+    "awards": {
+      "title": {
+        "mvp_intl": "Finals FMVP / Tournament MVP"
+      }
     }
   },
   "ja": {
@@ -184,7 +199,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL グループ1",
       "kplg2": "KPL グループ2",
-      "kplg3": "KPL グループ3"
+      "kplg3": "KPL グループ3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL プレーオフ",
@@ -192,12 +208,17 @@
     },
     "region": [
       "韓国",
-      "CN1",
+      "中国",
       "欧州",
       "北米",
       "南米",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "de": {
     "league": {
@@ -207,7 +228,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Gruppe 1",
       "kplg2": "KPL Gruppe 2",
-      "kplg3": "KPL Gruppe 3"
+      "kplg3": "KPL Gruppe 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Playoffs",
@@ -215,12 +237,17 @@
     },
     "region": [
       "Südkorea",
-      "CN1",
+      "Festlandchina",
       "Europa",
       "Nordamerika",
       "Südamerika",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "vi": {
     "league": {
@@ -230,7 +257,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Bảng 1",
       "kplg2": "KPL Bảng 2",
-      "kplg3": "KPL Bảng 3"
+      "kplg3": "KPL Bảng 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Playoff",
@@ -238,12 +266,17 @@
     },
     "region": [
       "Hàn Quốc",
-      "CN1",
+      "Trung Quốc",
       "Châu Âu",
       "Bắc Mỹ",
       "Nam Mỹ",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "pt-BR": {
     "league": {
@@ -253,7 +286,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Grupo 1",
       "kplg2": "KPL Grupo 2",
-      "kplg3": "KPL Grupo 3"
+      "kplg3": "KPL Grupo 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Playoffs",
@@ -261,12 +295,17 @@
     },
     "region": [
       "Coreia",
-      "CN1",
+      "China Continental",
       "Europa",
       "América do Norte",
       "América do Sul",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "tr": {
     "league": {
@@ -276,7 +315,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Grup 1",
       "kplg2": "KPL Grup 2",
-      "kplg3": "KPL Grup 3"
+      "kplg3": "KPL Grup 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Play-off",
@@ -284,12 +324,17 @@
     },
     "region": [
       "Kore",
-      "CN1",
+      "Çin",
       "Avrupa",
       "Kuzey Amerika",
       "Güney Amerika",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "nl": {
     "league": {
@@ -299,7 +344,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Groep 1",
       "kplg2": "KPL Groep 2",
-      "kplg3": "KPL Groep 3"
+      "kplg3": "KPL Groep 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Play-offs",
@@ -307,12 +353,17 @@
     },
     "region": [
       "Zuid-Korea",
-      "CN1",
+      "Volksrepubliek China",
       "Europa",
       "Noord-Amerika",
       "Zuid-Amerika",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "ru": {
     "league": {
@@ -322,7 +373,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL, группа 1",
       "kplg2": "KPL, группа 2",
-      "kplg3": "KPL, группа 3"
+      "kplg3": "KPL, группа 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL плей-офф",
@@ -330,12 +382,17 @@
     },
     "region": [
       "Корея",
-      "CN1",
+      "Китай",
       "Европа",
       "Северная Америка",
       "Южная Америка",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "es-ES": {
     "league": {
@@ -345,7 +402,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Grupo 1",
       "kplg2": "KPL Grupo 2",
-      "kplg3": "KPL Grupo 3"
+      "kplg3": "KPL Grupo 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Play-offs",
@@ -353,12 +411,17 @@
     },
     "region": [
       "Corea del Sur",
-      "CN1",
+      "China Continental",
       "Europa",
       "Norteamérica",
       "Sudamérica",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "fr": {
     "league": {
@@ -368,7 +431,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Groupe 1",
       "kplg2": "KPL Groupe 2",
-      "kplg3": "KPL Groupe 3"
+      "kplg3": "KPL Groupe 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Play-offs",
@@ -376,12 +440,17 @@
     },
     "region": [
       "Corée",
-      "CN1",
+      "Chine",
       "Région Europe",
       "Amérique du Nord",
       "Amérique du Sud",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "it": {
     "league": {
@@ -391,7 +460,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Gruppo 1",
       "kplg2": "KPL Gruppo 2",
-      "kplg3": "KPL Gruppo 3"
+      "kplg3": "KPL Gruppo 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Playoff",
@@ -399,12 +469,17 @@
     },
     "region": [
       "Corea",
-      "CN1",
+      "Cina",
       "Europa",
       "Nord America",
       "Sud America",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "zh-hans": {
     "league": {
@@ -414,7 +489,8 @@
       "tacj2": "K甲",
       "kplg1": "KPL 一组",
       "kplg2": "KPL 二组",
-      "kplg3": "KPL 三组"
+      "kplg3": "KPL 三组",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league": "{League}联赛",
@@ -428,11 +504,11 @@
     },
     "region": [
       "韩国",
-      "CN1",
+      "中国",
       "欧洲",
       "北美",
       "南美",
-      "CN2"
+      "K甲"
     ],
     "tournament": {
       "masters": "世界挑战者杯",
@@ -483,7 +559,7 @@
         "europe": "欧洲",
         "na": "北美",
         "sa": "南美",
-        "japan": "日本"
+        "japan": "K甲"
       },
       "sub": {
         "div1_spring": "甲级 春季赛 常规赛",
@@ -556,6 +632,14 @@
         "S": "S级"
       },
       "rival_heat": "热度 {Heat}"
+    },
+    "all_pro": {
+      "criteria": "KPL 按全 18 队常规赛三轮（含卡位赛）组别加权（S×1.15 / A×1.00 / B×0.85）评选各位置一/二/三阵；其余赛区按原版常规赛评分与胜率评选。完整五大分路王、季后赛 MVP 与 FMVP 见 Home 综合赛制「荣誉殿堂」。"
+    },
+    "awards": {
+      "title": {
+        "mvp_intl": "总决赛 FMVP / 赛事 MVP"
+      }
     }
   },
   "zh-hant": {
@@ -566,7 +650,8 @@
       "tacj2": "K甲",
       "kplg1": "KPL 一組",
       "kplg2": "KPL 二組",
-      "kplg3": "KPL 三組"
+      "kplg3": "KPL 三組",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league": "{League}聯賽",
@@ -580,11 +665,11 @@
     },
     "region": [
       "韓國",
-      "CN1",
+      "中國",
       "歐洲",
       "北美",
       "南美",
-      "CN2"
+      "K甲"
     ],
     "tournament": {
       "masters": "世界挑戰者盃",
@@ -635,7 +720,7 @@
         "europe": "歐洲",
         "na": "北美",
         "sa": "南美",
-        "japan": "日本"
+        "japan": "K甲"
       },
       "sub": {
         "div1_spring": "甲級 春季 例行賽",
@@ -708,6 +793,14 @@
         "S": "S級"
       },
       "rival_heat": "熱度 {Heat}"
+    },
+    "all_pro": {
+      "criteria": "KPL 按全 18 隊例行賽三輪（含卡位賽）組別加權（S×1.15 / A×1.00 / B×0.85）評選各位置一/二/三陣；其餘賽區按原版例行賽評分與勝率評選。完整五大分路王、季後賽 MVP 與 FMVP 見 Home 綜合賽制「榮譽殿堂」。"
+    },
+    "awards": {
+      "title": {
+        "mvp_intl": "總決賽 FMVP / 賽事 MVP"
+      }
     }
   },
   "pl": {
@@ -718,7 +811,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL Grupa 1",
       "kplg2": "KPL Grupa 2",
-      "kplg3": "KPL Grupa 3"
+      "kplg3": "KPL Grupa 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Playoffs",
@@ -726,12 +820,17 @@
     },
     "region": [
       "Korea",
-      "CN1",
+      "Chiny",
       "Europa",
       "Ameryka Płn.",
       "Ameryka Płd.",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "th": {
     "league": {
@@ -741,7 +840,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL กลุ่ม 1",
       "kplg2": "KPL กลุ่ม 2",
-      "kplg3": "KPL กลุ่ม 3"
+      "kplg3": "KPL กลุ่ม 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL เพลย์ออฟ",
@@ -749,12 +849,17 @@
     },
     "region": [
       "เกาหลี",
-      "CN1",
+      "จีน",
       "ยุโรป",
       "อเมริกาเหนือ",
       "อเมริกาใต้",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   },
   "haw": {
     "league": {
@@ -764,7 +869,8 @@
       "tacj2": "KGL",
       "kplg1": "KPL 1",
       "kplg2": "KPL 2",
-      "kplg3": "KPL 3"
+      "kplg3": "KPL 3",
+      "kpl": "KPL"
     },
     "competition_name": {
       "league_spring_playoff": "KPL Playoffs",
@@ -772,11 +878,16 @@
     },
     "region": [
       "Kōlea",
-      "CN1",
+      "Kina",
       "ʻEulopa",
       "ʻAmelika ʻĀkau",
       "ʻAmelika Hema",
-      "CN2"
-    ]
+      "KGL"
+    ],
+    "standing": {
+      "tab": {
+        "japan": "KGL"
+      }
+    }
   }
 }

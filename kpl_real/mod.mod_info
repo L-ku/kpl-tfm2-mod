@@ -1,9 +1,9 @@
 {
   "name": "KPL + Real LoL Teams",
   "author": "L-ku",
-  "version": "1.3.0",
-  "description": "中国赛区替换为 KPL 18 真队 + 10 支真实 K 甲队，其余四大赛区（LCK/LEC/LCS/CBLOL 及次级联赛）同步 2026 现实战队，配合 KPL SAB 赛制 mod 使用。\nv1.3.0（对照 2026 现实，保留 12 支挂名队不变）：\n• 全部 12 联赛 108 支真实队伍实装 64×64 官方队徽像素重绘（LCK CL / 共享青训附带 CL / AC 角标）。\n• K 甲（TACJ2）换为 10 支真实 K 甲队（WST、常山UUG、无锡TCG、上海XYG、SYG、广州白云LTG、郑州MTG、东莞Wz、石家庄WLT、九江TKL）；外赛区同步 2026 更名与真实次级队。\n• 按现实母公司财力、粉丝基数、2026 战力与教练配置重校准全部 108 队财务/人气/实力/Staff（修复 KPL 二三组教练过低问题）。\nv1.3.0: All 108 non-filler teams across 12 leagues updated to 2026 real names, 64x64 pixel-art official crests, finances, fans, levels, and staff (incl. 10 real KGL clubs & T2 ERL/NACL/CD/LCK CL). Base 0.8.0 & KPL SAB compatible.",
-  "last_updated": "2026-12-19",
+  "version": "1.5.0",
+  "description": "中国赛区替换为 KPL 18 真队 + 10 支真实 K 甲队，其余四大赛区同步 2026 现实战队、队徽与财力，配合 KPL SAB 赛制 mod 使用。\nv1.5.0（配套 KPL SAB v2.4.0）：\n• 全 17 语种肃清「CN1/CN2/日本」字样，统一为「中国」与「K甲（KGL）」，并更新全明星投票与排名页签本地化文案。\n• 静态归零 A/B 组重复奖金表，保持 KPL 10 档阶梯奖金与年度总决赛提档奖金。\n\nv1.5.0: Companion pack for KPL SAB v2.4.0 — unified China & KGL (K甲) region/tab localization across 17 locales, updated All-Star text, and zeroed A/B duplicate league prize tables.",
+  "last_updated": "2026-12-21",
   "dependencies": [
     {
       "mod_id": "base",

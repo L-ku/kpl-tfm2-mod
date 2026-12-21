@@ -8,6 +8,14 @@
       "cw_header": "西部挑战者杯",
       "teams": "支队伍",
       "header_slots": "名额"
+    },
+    "all_pro_selection": {
+      "content": "根据 {League} {Season} 常规赛全量数据，各位置最佳阵容一/二/三阵已公布（KPL 赛区含 S/A/B 三轮与卡位赛组别加权，详情与五大分路王见 Home 综合赛制「荣誉殿堂」）。每位入选选手所在俱乐部可获得奖金：一阵 {AllProFirstPrizeMoney}、二阵 {AllProSecondPrizeMoney}、三阵 {AllProThirdPrizeMoney}。"
+    },
+    "all_star_vote": {
+      "body": {
+        "open": "{Year} 全明星赛粉丝投票正式开启。东部（韩国·中国·K甲）与西部赛区各位置得票最高的选手将入选全明星，投票截止日期为{CloseDate}。"
+      }
     }
   },
   "zh-hant": {
@@ -19,6 +27,14 @@
       "cw_header": "西部挑戰者盃",
       "teams": "支隊伍",
       "header_slots": "名額"
+    },
+    "all_pro_selection": {
+      "content": "根據 {League} {Season} 例行賽全量資料，各位置最佳陣容一/二/三陣已公佈（KPL 賽區含 S/A/B 三輪與卡位賽組別加權，詳情與五大分路王見 Home 綜合賽制「榮譽殿堂」）。每位入選選手所屬俱樂部可獲得獎金：一陣 {AllProFirstPrizeMoney}、二陣 {AllProSecondPrizeMoney}、三陣 {AllProThirdPrizeMoney}。"
+    },
+    "all_star_vote": {
+      "body": {
+        "open": "{Year} 全明星賽粉絲投票正式開跑。東部（韓國·中國·K甲）與西部賽區各位置得票最高的選手將入選全明星，投票截止日期為{CloseDate}。"
+      }
     }
   },
   "en": {
@@ -30,6 +46,28 @@
       "cw_header": "Challengers Cup Western",
       "teams": " teams",
       "header_slots": "Slots"
+    },
+    "all_pro_selection": {
+      "content": "The {League} {Season} All-Pro 1st, 2nd, and 3rd Teams have been announced (KPL uses 18-team S/A/B weighted stats; see Hall of Fame for Five Lane Kings). Club bonuses per selected player: 1st {AllProFirstPrizeMoney}, 2nd {AllProSecondPrizeMoney}, 3rd {AllProThirdPrizeMoney}."
+    },
+    "all_star_vote": {
+      "body": {
+        "open": "Fan voting for the {Year} All-Star Game is now open. In both the East (Korea, China, KGL) and the West, the top vote-getter at each position earns an All-Star spot. Voting closes on {CloseDate}."
+      }
+    }
+  },
+  "ko": {
+    "all_star_vote": {
+      "body": {
+        "open": "{Year} 올스타전 팬 투표가 시작됐습니다. 동부(한국·중국·KGL)와 서부에서 포지션마다 가장 많은 표를 받은 선수가 올스타로 뽑히며, 투표 마감은 {CloseDate}입니다."
+      }
+    }
+  },
+  "ja": {
+    "all_star_vote": {
+      "body": {
+        "open": "{Year} オールスター戦のファン投票が始まりました。東地区（韓国・中国・KGL）と西地区で、ポジションごとに最多得票の選手がオールスターに選ばれます。投票の締め切りは{CloseDate}です。"
+      }
     }
   }
 }
