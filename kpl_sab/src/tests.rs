@@ -7580,3 +7580,294 @@ fn v240_sab_board_v2_round_protocol_and_client_round1_headers_colors_and_rank_ba
     assert_eq!(rank_group_badge_label(1, "B"), "KPL 第一轮 · 三组");
     assert_eq!(rank_group_badge_label(2, "A"), "KPL · A 组");
 }
+
+// ============================ v2.4.1 单元测试（卡位赛窗口期不提前升组 + 自愈） ============================
+
+fn make_v241_card_window_fixture(orphan_count: usize) -> FakeServer {
+    let mut fs = FakeServer::default();
+    let real_names = [
+        "成都AG超玩会", "重庆狼队", "北京WB", "广州TTG", "佛山DRG", "苏州KSG",
+        "济南RW侠", "上海EDG.M", "南通Hero久竞", "深圳DYG", "北京JDG", "杭州LGD.NBW",
+        "长沙TES.A", "武汉eStarPro", "西安WE", "桐乡情久", "上海RNG.M", "深圳KLG",
+    ];
+    for (i, n) in real_names.iter().enumerate() {
+        let lid = if i < 6 { 1 } else if i < 12 { 2 } else { 3 };
+        fs.add_record(
+            RecordKindV1::Team,
+            10 + i,
+            &[
+                ("name", &format!("\"{n}\"")),
+                ("league_id", &lid.to_string()),
+                ("news", "[]"),
+            ],
+        );
+    }
+    fs.add_record(RecordKindV1::League, 1, &[("name", "\"TACC\""), ("region_id", "1"), ("division", "0"), ("competitions", "[101]")]);
+    fs.add_record(RecordKindV1::League, 2, &[("name", "\"TACC2\""), ("region_id", "1"), ("division", "0"), ("competitions", "[102]")]);
+    fs.add_record(RecordKindV1::League, 3, &[("name", "\"TACJ\""), ("region_id", "1"), ("division", "0"), ("competitions", "[103]")]);
+
+    let make_standings = |base_tid: usize| -> String {
+        let mut parts = Vec::new();
+        for k in 0..6 {
+            let tid = base_tid + k;
+            let w = 5 - k;
+            let l = k;
+            parts.push(format!(
+                "\"{tid}\":{{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":{l},\"set_lose\":{},\"set_win\":{},\"win\":{w}}}",
+                l * 3,
+                w * 3
+            ));
+        }
+        format!("{{{}}}", parts.join(","))
+    };
+
+    for (g_idx, (cid, base_mid, base_tid)) in [(101usize, 1000usize, 10usize), (102, 2000, 16), (103, 3000, 22)].iter().enumerate() {
+        let mut mids = Vec::new();
+        for k in 0..45usize {
+            let mid = base_mid + k;
+            mids.push(mid.to_string());
+            let (state, date, t1, t2) = if k < 30 {
+                ("\"End\":{\"winner\":10,\"team1_score\":3,\"team2_score\":0}", "2026-03-11T17:00:00", *base_tid, *base_tid + 1)
+            } else {
+                // 故意放跨组旧对阵，验证卡位赛布置时会被清成原组占位而非提前升降
+                ("\"Waiting\"", "2026-03-17T17:00:00", 10 + g_idx, 20 + g_idx)
+            };
+            let rs_json = if k < 30 {
+                format!("{{{state}}}")
+            } else {
+                state.to_string()
+            };
+            fs.add_record(
+                RecordKindV1::Match,
+                mid,
+                &[
+                    ("running_state", &rs_json),
+                    ("date", &format!("\"{date}\"")),
+                    ("need_win", "3"),
+                    ("team1", &format!("{{\"Normal\":{t1}}}")),
+                    ("team2", &format!("{{\"Normal\":{t2}}}")),
+                    ("is_practice", "false"),
+                ],
+            );
+        }
+        fs.add_record(
+            RecordKindV1::LeagueCompetition,
+            *cid,
+            &[
+                ("finalized", "false"),
+                ("league_type", "\"Spring\""),
+                ("matches", &format!("[{}]", mids.join(","))),
+                ("standings", &make_standings(*base_tid)),
+            ],
+        );
+        fs.set_save(&format!("rr_round_{base_mid}"), "1");
+    }
+    for k in 0..orphan_count {
+        fs.add_record(
+            RecordKindV1::Match,
+            5000 + k,
+            &[
+                ("running_state", "\"Waiting\""),
+                ("date", "\"2099-12-31T00:00:00\""),
+                ("need_win", "3"),
+                ("team1", "{\"Normal\":10}"),
+                ("team2", "{\"Normal\":11}"),
+                ("is_practice", "false"),
+            ],
+        );
+    }
+    fs
+}
+
+/// v2.4.1 单测 1：第二轮结束后布置 4 场 BO7 卡位赛期间，严禁提前把 A1/A2 搬进 S 组（或把 B1/B2 搬进 A 组）；
+/// 窗口期单场卡位赛完赛造成引擎脏写 `S.standings` 时自动清理，看板维持 `v2\t2` 显示第二轮原班三组；
+/// 直到全部 4 场 BO7 打完，才按真实胜负搬队并切换 `v2\t3` 第三轮分组。
+#[test]
+fn v241_card_matches_keep_round2_groups_until_all_four_bo7_finish() {
+    let mut fs = make_v241_card_window_fixture(4);
+    fs.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        // 1) 第 30 场打完：轮次清零 + 布置 4 场 BO7 卡位赛 + 刷新 SAB 看板
+        maybe_reset_rounds(ctx);
+        maybe_cards(ctx);
+        publish_sab_board(ctx);
+
+        assert_eq!(ctx.save_get_string("card_setup_1000").as_deref(), Some("1"));
+        assert!(ctx.save_get_string("card_done_1000").is_none());
+        assert_eq!(
+            ctx.save_get_string("card_pairs_1000").as_deref(),
+            Some("14,17;15,16;20,23;21,22"),
+            "卡位赛对阵应为 S5vsA2(14,17)、S6vsA1(15,16)、A5vsB2(20,23)、A6vsB1(21,22)"
+        );
+
+        // A1(16)/A2(17) 绝不能提前出现在 S 组！S5(14)/S6(15) 仍留 S 组！B1(22)/B2(23) 仍留 B 组！
+        for tid in 10..=15 {
+            assert_eq!(team_league(ctx, tid), Some(1), "卡位赛未打前 S 组队 {tid} 应留在 TACC");
+        }
+        for tid in 16..=21 {
+            assert_eq!(team_league(ctx, tid), Some(2), "卡位赛未打前 A 组队 {tid} 应留在 TACC2");
+        }
+        for tid in 22..=27 {
+            assert_eq!(team_league(ctx, tid), Some(3), "卡位赛未打前 B 组队 {tid} 应留在 TACJ");
+        }
+        let s_ids: Vec<usize> = parse_standings(&ctx.record_get_json(RecordKindV1::LeagueCompetition, 101, "standings").unwrap())
+            .into_iter().map(|r| r.team).collect();
+        let a_ids: Vec<usize> = parse_standings(&ctx.record_get_json(RecordKindV1::LeagueCompetition, 102, "standings").unwrap())
+            .into_iter().map(|r| r.team).collect();
+        assert!(!s_ids.contains(&16) && !s_ids.contains(&17), "S 组积分表不应提前出现 A1/A2: {s_ids:?}");
+        assert!(s_ids.contains(&14) && s_ids.contains(&15), "S 组积分表应保留 S5/S6: {s_ids:?}");
+        assert!(a_ids.contains(&16) && a_ids.contains(&17), "A 组积分表应保留 A1/A2: {a_ids:?}");
+        assert!(!a_ids.contains(&22) && !a_ids.contains(&23), "A 组积分表不应提前出现 B1/B2: {a_ids:?}");
+
+        // 第三轮占位赛程（S 组 1030..1045）全部由 S 组原 6 队构成
+        for mid in 1030..1045 {
+            let t1 = match_team(ctx, mid, "team1").unwrap();
+            let t2 = match_team(ctx, mid, "team2").unwrap();
+            assert!((10..=15).contains(&t1) && (10..=15).contains(&t2), "未开打卡位赛前 S 组 R3 占位不应含外组队: {t1} vs {t2}");
+        }
+
+        // SAB 看板应锁定 round=2 且保留第二轮真实胜负与原班三组
+        let board = ctx.save_get_string(SAB_BOARD_KEY).unwrap();
+        let (r_win, rows_win) = parse_sab_board(&board);
+        assert_eq!(r_win, 2, "卡位赛窗口期 SAB 看板应保持第 2 轮（显示卡位线配色）");
+        let s_board: Vec<usize> = rows_win.iter().filter(|r| r.group == "S").map(|r| r.team).collect();
+        let a_board: Vec<usize> = rows_win.iter().filter(|r| r.group == "A").map(|r| r.team).collect();
+        let b_board: Vec<usize> = rows_win.iter().filter(|r| r.group == "B").map(|r| r.team).collect();
+        assert_eq!(s_board, vec![10, 11, 12, 13, 14, 15]);
+        assert_eq!(a_board, vec![16, 17, 18, 19, 20, 21]);
+        assert_eq!(b_board, vec![22, 23, 24, 25, 26, 27]);
+        assert_eq!(rows_win[0].win, 5, "应保留第二轮真实终局战绩供卡位赛期间对照");
+
+        // 2) 模拟第 1 场卡位赛（14 vs 17）打完（A2=17 胜），引擎把 17 脏写进了 S.standings
+        rec_set_json(
+            ctx,
+            RecordKindV1::Match,
+            5000,
+            "running_state",
+            "{\"End\":{\"winner\":17,\"team1_score\":2,\"team2_score\":4}}",
+        );
+        rec_set_json(
+            ctx,
+            RecordKindV1::LeagueCompetition,
+            101,
+            "standings",
+            "{\"10\":{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":0,\"set_lose\":0,\"set_win\":0,\"win\":0},\
+              \"11\":{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":0,\"set_lose\":0,\"set_win\":0,\"win\":0},\
+              \"12\":{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":0,\"set_lose\":0,\"set_win\":0,\"win\":0},\
+              \"13\":{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":0,\"set_lose\":0,\"set_win\":0,\"win\":0},\
+              \"14\":{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":1,\"set_lose\":4,\"set_win\":2,\"win\":0},\
+              \"15\":{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":0,\"set_lose\":0,\"set_win\":0,\"win\":0},\
+              \"17\":{\"assist\":0,\"death\":0,\"kill\":0,\"lose\":0,\"set_lose\":2,\"set_win\":4,\"win\":1}}",
+        );
+        cache_clear();
+        maybe_cards(ctx);
+        publish_sab_board(ctx);
+
+        assert!(ctx.save_get_string("card_done_1000").is_none());
+        let s_after_c1: Vec<usize> = parse_standings(&ctx.record_get_json(RecordKindV1::LeagueCompetition, 101, "standings").unwrap())
+            .into_iter().map(|r| r.team).collect();
+        assert!(!s_after_c1.contains(&17), "4 场卡位赛未全结束前，引擎脏写入 S.standings 的外组队 17 应被立即清掉: {s_after_c1:?}");
+        assert_eq!(team_league(ctx, 17), Some(2), "4 场未全结束前 17 仍保持在 A 组");
+
+        // 3) 剩余 3 场 BO7 全部打完：
+        //    5000: 17(A2) 胜 14(S5) → 17 升 S，14 降 A
+        //    5001: 15(S6) 胜 16(A1) → 15 留 S，16 留 A（证明 A1 输了不会进 S！）
+        //    5002: 20(A5) 胜 23(B2) → 20 留 A，23 留 B
+        //    5003: 22(B1) 胜 21(A6) → 22 升 A，21 降 B
+        rec_set_json(ctx, RecordKindV1::Match, 5001, "running_state", "{\"End\":{\"winner\":15,\"team1_score\":4,\"team2_score\":3}}");
+        rec_set_json(ctx, RecordKindV1::Match, 5002, "running_state", "{\"End\":{\"winner\":20,\"team1_score\":4,\"team2_score\":1}}");
+        rec_set_json(ctx, RecordKindV1::Match, 5003, "running_state", "{\"End\":{\"winner\":22,\"team1_score\":2,\"team2_score\":4}}");
+        cache_clear();
+        maybe_cards(ctx);
+        publish_sab_board(ctx);
+
+        assert_eq!(ctx.save_get_string("card_done_1000").as_deref(), Some("1"));
+        assert_eq!(ctx.save_get_string("regroup_done_1000_2").as_deref(), Some("1"));
+        for &tid in &[10usize, 11, 12, 13, 17, 15] {
+            assert_eq!(team_league(ctx, tid), Some(1), "卡位赛打完后 S 组应含 {tid}");
+        }
+        assert_eq!(team_league(ctx, 16), Some(2), "输掉卡位赛的 A1(16) 应留在 A 组");
+        for &tid in &[18usize, 19, 14, 16, 20, 22] {
+            assert_eq!(team_league(ctx, tid), Some(2), "卡位赛打完后 A 组应含 {tid}");
+        }
+        for &tid in &[24usize, 25, 26, 27, 23, 21] {
+            assert_eq!(team_league(ctx, tid), Some(3), "卡位赛打完后 B 组应含 {tid}");
+        }
+
+        // 看板切入第 3 轮并反映最终真实分组
+        let board3 = ctx.save_get_string(SAB_BOARD_KEY).unwrap();
+        let (r3, rows3) = parse_sab_board(&board3);
+        assert_eq!(r3, 3, "4 场 BO7 全部结束后看板应切入第 3 轮");
+        let s3: HashSet<usize> = rows3.iter().filter(|r| r.group == "S").map(|r| r.team).collect();
+        let a3: HashSet<usize> = rows3.iter().filter(|r| r.group == "A").map(|r| r.team).collect();
+        let b3: HashSet<usize> = rows3.iter().filter(|r| r.group == "B").map(|r| r.team).collect();
+        assert_eq!(s3, [10, 11, 12, 13, 17, 15].into_iter().collect());
+        assert_eq!(a3, [18, 19, 14, 16, 20, 22].into_iter().collect());
+        assert_eq!(b3, [24, 25, 26, 27, 23, 21].into_iter().collect());
+    });
+}
+
+/// v2.4.1 单测 2：① v2.4.0 遗留档在卡位赛窗口期读档时自动把被提前搬进 S 组的 A1/A2 自愈回 A 组；
+/// ② 极端缺少孤儿槽位无法排卡位赛时，才回退到按名次直接升降并标记完成。
+#[test]
+fn v241_mid_card_window_heals_legacy_v240_premature_swap_and_no_room_fallback() {
+    // 场景 A：模拟 v2.4.0 遗留档——已设 card_setup_1000=1，未设 card_done_1000，无 rr_standings_*_2，
+    // 且旧版已提前把 A1(16)/A2(17) 搬进了 S 组、把 S5(14)/S6(15) 搬进了 A 组。
+    let mut fs = make_v241_card_window_fixture(4);
+    fs.set_save("rr_rank_1000_2", "10,11,12,13,14,15");
+    fs.set_save("rr_rank_2000_2", "16,17,18,19,20,21");
+    fs.set_save("rr_rank_3000_2", "22,23,24,25,26,27");
+    fs.set_save("card_setup_1000", "1");
+    fs.set_save("card_mids_1000", "5000,5001,5002,5003");
+    fs.set_save("card_pairs_1000", "14,17;15,16;20,23;21,22");
+    fs.set_save("move_done_1000_2", "1");
+    fs.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        // 人工构造 v2.4.0 提前换组状态（A1/A2 在 S 组，B1/B2 在 A 组）
+        let (ps, pa, pb) = new_groups(2, &[10, 11, 12, 13, 14, 15], &[16, 17, 18, 19, 20, 21], &[22, 23, 24, 25, 26, 27]).unwrap();
+        move_group_to_container(ctx, 101, "TACC", &ps);
+        move_group_to_container(ctx, 102, "TACC2", &pa);
+        move_group_to_container(ctx, 103, "TACJ", &pb);
+        assert_eq!(team_league(ctx, 16), Some(1));
+        assert_eq!(team_league(ctx, 17), Some(1));
+
+        // 读档调用 maybe_cards + publish_sab_board：应自动把 A1/A2 自愈回 A 组、S5/S6 回 S 组
+        cache_clear();
+        maybe_cards(ctx);
+        publish_sab_board(ctx);
+
+        assert_eq!(team_league(ctx, 16), Some(2), "遗留档 A1(16) 应被自愈回 A 组");
+        assert_eq!(team_league(ctx, 17), Some(2), "遗留档 A2(17) 应被自愈回 A 组");
+        assert_eq!(team_league(ctx, 14), Some(1), "遗留档 S5(14) 应被自愈回 S 组");
+        assert_eq!(team_league(ctx, 15), Some(1), "遗留档 S6(15) 应被自愈回 S 组");
+        assert_eq!(team_league(ctx, 22), Some(3), "遗留档 B1(22) 应被自愈回 B 组");
+        let (r, rows) = parse_sab_board(&ctx.save_get_string(SAB_BOARD_KEY).unwrap());
+        assert_eq!(r, 2);
+        let s_ids: Vec<usize> = rows.iter().filter(|x| x.group == "S").map(|x| x.team).collect();
+        let a_ids: Vec<usize> = rows.iter().filter(|x| x.group == "A").map(|x| x.team).collect();
+        assert_eq!(s_ids, vec![10, 11, 12, 13, 14, 15]);
+        assert_eq!(a_ids, vec![16, 17, 18, 19, 20, 21]);
+    });
+
+    // 场景 B：只有 2 个孤儿槽位（无法安排 4 场卡位赛）→ 安全回退到纯名次升降并标 done
+    let mut fs_fb = make_v241_card_window_fixture(2);
+    fs_fb.with_ctx(|ctx| {
+        let _g = cache_test_guard();
+        played_cache_full_reset();
+        cache_clear();
+
+        maybe_reset_rounds(ctx);
+        maybe_cards(ctx);
+        assert!(ctx.save_get_string("card_setup_1000").is_none());
+        assert_eq!(ctx.save_get_string("card_done_1000").as_deref(), Some("1"));
+        assert_eq!(ctx.save_get_string("regroup_done_1000_2").as_deref(), Some("1"));
+        assert_eq!(team_league(ctx, 16), Some(1), "跳过卡位赛回退时 A1 按名次升入 S 组");
+        assert_eq!(team_league(ctx, 17), Some(1), "跳过卡位赛回退时 A2 按名次升入 S 组");
+    });
+}

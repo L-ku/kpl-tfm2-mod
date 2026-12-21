@@ -6,6 +6,13 @@
 //! names (avoids duplicates / wrong-team assignments).
 //!
 //!
+//! 2.4.1 (2026-12-21): 修复第二轮卡位赛未开打前 A1/A2 提前出现在 S 组（及 B1/B2 提前出现在 A 组）的 bug：
+//!   - `maybe_cards` 布置卡位赛阶段不再用 `new_groups(2)` 提前搬队，改为维持第二轮原分组（S5/S6 留 S、A1/A2 留 A、
+//!     B1/B2 留 B），仅在 4 场 BO7 全部打完后按真实胜负搬队与重写第三轮赛程；窗口期内同步清理引擎写入 S 容器的
+//!     卡位赛临时胜负并自动自愈 v2.4.0 遗留档；
+//!   - `maybe_reset_rounds` 落盘第二轮终局积分快照 `rr_standings_{tag}_2`，`publish_sab_board` 在卡位赛窗口期内保持
+//!     `round = 2` 并锁定展示第二轮原班三组与卡位线配色，打完 4 场 BO7 后再切入第 3 轮。
+//!
 //! 2.4.0 (2026-12-21): KPL 三组大一统、唯一总冠军、新闻/语言/训练赛互通与第一轮面板适配：
 //!   - KPL 三组大一统（`unify_cn_region`）：`TACC`/`TACC2`/`TACJ`（S/A/B）全员并入 `region_id = 1`
 //!     （「中国」），`TACJ2`（K甲）独立守住 `region_id = 5, division = 0`（「K甲」），365 天零崩溃；
@@ -647,7 +654,7 @@ impl StableServerExtension for KplNaming {
 }
 
 fn init(host: &StableHost) -> StableMod {
-    host.log(LogLevel::Info, "[kpl_sab] naming + 5ban + master-rotation + honors-gala + cn-unify v2.4.0 loaded");
+    host.log(LogLevel::Info, "[kpl_sab] naming + 5ban + master-rotation + honors-gala + cn-unify v2.4.1 loaded");
     let mut decl = StableMod::new("kpl_sab");
     decl.set_server_extension(KplNaming);
     decl.add_draft_score_hook(RotDraftObserver);

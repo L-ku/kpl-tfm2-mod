@@ -394,14 +394,18 @@ pub(crate) fn publish_sab_board(ctx: &mut StableServerCtx<'_>) {
                 min_played = min_played.min(rr_played(ctx, &v[..end]));
             }
         }
+        let s_tag = comp_mids(ctx, c.s).and_then(|v| v.first().copied());
+        let in_card_window = s_tag.map_or(false, |tag| {
+            ctx.save_get_string(&format!("card_setup_{}", tag)).is_some()
+                && ctx.save_get_string(&format!("card_done_{}", tag)).is_none()
+        });
         round = if min_played == usize::MAX || min_played < RR_PER_ROUND {
             1
-        } else if min_played < RR_PER_ROUND * 2 {
+        } else if min_played < RR_PER_ROUND * 2 || in_card_window {
             2
         } else {
             3
         };
-        let s_tag = comp_mids(ctx, c.s).and_then(|v| v.first().copied());
         // Day 7 总决赛前临时替换 S.standings 时，优先从备份恢复真实 S 组常规赛积分，避免面板抖动。
         let s_bak_rows = s_tag
             .and_then(|tag| ctx.save_get_string(&format!("po_s_standings_bak_{}", tag)))
@@ -431,7 +435,42 @@ pub(crate) fn publish_sab_board(ctx: &mut StableServerCtx<'_>) {
             .filter(|&t| seat_of(ctx, t) != Seat::Filler12)
             .collect();
         for (tag, cid) in [("S", c.s), ("A", c.a), ("B", c.b)] {
-            let rows = if tag == "S" {
+            let rows = if in_card_window {
+                let cid_tag = comp_mids(ctx, cid).and_then(|v| v.first().copied());
+                let from_snap = cid_tag
+                    .and_then(|t| ctx.save_get_string(&format!("rr_standings_{}_2", t)))
+                    .map(|j| {
+                        let mut rows = parse_standings(&j);
+                        let filler: HashMap<usize, bool> = rows
+                            .iter()
+                            .map(|r| (r.team, seat_of(ctx, r.team) == Seat::Filler12))
+                            .collect();
+                        rank_rows(&mut rows, &filler);
+                        rows
+                    })
+                    .filter(|v| {
+                        v.iter()
+                            .filter(|r| seat_of(ctx, r.team) != Seat::Filler12)
+                            .count()
+                            >= 6
+                    });
+                from_snap
+                    .or_else(|| {
+                        saved_rank(ctx, cid, 2).map(|ids| {
+                            ids.into_iter()
+                                .take(6)
+                                .map(|team| StandRow {
+                                    team,
+                                    win: 0,
+                                    lose: 0,
+                                    set_win: 0,
+                                    set_lose: 0,
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .unwrap_or_else(|| standings_ranked(ctx, cid))
+            } else if tag == "S" {
                 s_bak_rows.clone().unwrap_or_else(|| standings_ranked(ctx, cid))
             } else if tag == "A" {
                 a_rows.clone()
@@ -443,7 +482,7 @@ pub(crate) fn publish_sab_board(ctx: &mut StableServerCtx<'_>) {
                 if seat_of(ctx, r.team) == Seat::Filler12 {
                     continue; // 挂名队不进榜（和 po_plan 取前 6 的口径一致）
                 }
-                if tag == "S" {
+                if !in_card_window && tag == "S" {
                     if let Some(ref allow) = s_po_allow {
                         if !allow.contains(&r.team) {
                             continue;
@@ -454,6 +493,8 @@ pub(crate) fn publish_sab_board(ctx: &mut StableServerCtx<'_>) {
                     if rank >= 6 {
                         break;
                     }
+                } else if in_card_window && rank >= 6 {
+                    break;
                 }
                 rank += 1;
                 body.push_str(&format!(

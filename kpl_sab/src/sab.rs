@@ -257,6 +257,13 @@ pub(crate) fn maybe_reset_rounds(ctx: &mut StableServerCtx<'_>) {
             .collect::<Vec<_>>()
             .join(",");
         ctx.save_set_string(&format!("rr_rank_{}_{}", season_tag, prev + 1), &rank_ids);
+        if prev + 1 == 2 {
+            if let Some(st_json) =
+                ctx.record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
+            {
+                ctx.save_set_string(&format!("rr_standings_{}_2", season_tag), &st_json);
+            }
+        }
         // ② 第三轮打完 = 常规赛结束：名次要留给赛季末升降级，**不能清零**。
         //    第 1、2 轮边界（15/30 场）才清零进入下一轮；45 场只快照。
         if round >= RR_TOTAL_ROUNDS {
@@ -292,11 +299,12 @@ pub(crate) const REG_GROUP_EXPERIMENT: bool = true;
 pub(crate) const REGROUP_GAP_DAYS: i64 = 5;
 
 /// 第二轮结束用**真打的 BO7 卡位赛**决定第三轮分组（而不是直接按名次搬）。
-///   ① 30 场边界先按名次写一套「临时第三轮分组」（保证第三轮 3/17 能正常开打），
+///   ① 30 场边界先维持第二轮原分组不动（绝不未打先升 A1/A2 或先降 S5/S6），仅用原分组占位第三轮槽位；
 ///   ② 同时从 2099 孤儿 Match 里借 4 场，改成 BO7（need_win=4）排在 3/12–3/15，
 ///      追加到 S 容器的 matches 数组尾部（索引 45..48，不影响 45 场正赛），
+///      窗口期内持续守护三组归属与积分表不被卡位赛临时胜负污染（并自动自愈 v2.4.0 旧档）；
 ///   ③ 4 场都 End 后从 Match.running_state.End 里读 winner/比分，
-///      若第三轮一场未打就重写 30-44 槽位 + 搬队 + 重写积分表；否则保留临时分组。
+///      若第三轮一场未打就按真实胜负重写 30-44 槽位 + 搬队 + 重写积分表。
 pub(crate) const CARD_MATCHES: bool = true;
 pub(crate) const CARD_NEED_WIN: i64 = 4;
 
@@ -1681,6 +1689,72 @@ pub(crate) fn match_day(ctx: &StableServerCtx<'_>, mid: usize) -> Option<String>
         .map(|d| d.split('T').next().unwrap_or(&d).to_string())
 }
 
+/// 第二轮原分组（S1..S6、A1..A6、B1..B6）：卡位赛尚未全部结束前维持原组不动，
+/// 绝不提前把 A1/A2 搬进 S 组或把 B1/B2 搬进 A 组。
+pub(crate) fn round2_stay_groups(
+    s: &[usize],
+    a: &[usize],
+    b: &[usize],
+) -> Option<[[usize; 6]; 3]> {
+    if s.len() < 6 || a.len() < 6 || b.len() < 6 {
+        return None;
+    }
+    Some([
+        [s[0], s[1], s[2], s[3], s[4], s[5]],
+        [a[0], a[1], a[2], a[3], a[4], a[5]],
+        [b[0], b[1], b[2], b[3], b[4], b[5]],
+    ])
+}
+
+/// 卡位赛窗口期内（已布置但 4 场尚未全部结束、且第三轮一场未打）维持第二轮原分组：
+/// - `Team.league_id` 保持 S1..S6 ∈ TACC、A1..A6 ∈ TACC2、B1..B6 ∈ TACJ；
+/// - 三容器 `standings` 保持干净的 0-0 原班 6 队（清除引擎因卡位赛挂在 S 容器写入的外组队与临时胜负，
+///   同时自动自愈 v2.4.0 遗留档中被提前搬进 S 组的 A1/A2 与搬进 A 组的 B1/B2）；
+/// - 未开打的第三轮占位槽位 `mids[30..45]` 保持原组对阵，等 4 场 BO7 全部打完后再由 `apply_card_groups` 覆写为真实分组。
+pub(crate) fn keep_round2_groups_during_cards(
+    ctx: &mut StableServerCtx<'_>,
+    cids: &[usize; 3],
+    mids: &[Vec<usize>],
+    stay: &[[usize; 6]; 3],
+) {
+    let league_names = ["TACC", "TACC2", "TACJ"];
+    for i in 0..3 {
+        let expected_lid = league_id_by_name(ctx, league_names[i]);
+        let mut want_ids = stay[i].to_vec();
+        want_ids.sort_unstable();
+
+        let cur_rows = ctx
+            .record_get_json(RecordKindV1::LeagueCompetition, cids[i], "standings")
+            .map(|j| parse_standings(&j))
+            .unwrap_or_default();
+        let mut cur_ids: Vec<usize> = cur_rows.iter().map(|r| r.team).collect();
+        cur_ids.sort_unstable();
+        let standings_clean = cur_ids == want_ids
+            && cur_rows.iter().all(|r| {
+                r.win == 0 && r.lose == 0 && r.set_win == 0 && r.set_lose == 0
+            });
+        let leagues_clean = expected_lid.map_or(true, |lid| {
+            stay[i].iter().all(|&t| team_league(ctx, t) == Some(lid))
+        });
+        if !standings_clean || !leagues_clean {
+            let _ = move_group_to_container(ctx, cids[i], league_names[i], &stay[i]);
+        }
+
+        let seg_clean = mids[i].len() >= 45
+            && mids[i][30..45].iter().all(|&mid| {
+                match (match_team(ctx, mid, "team1"), match_team(ctx, mid, "team2")) {
+                    (Some(t1), Some(t2)) => {
+                        stay[i].contains(&t1) && stay[i].contains(&t2) && t1 != t2
+                    }
+                    _ => false,
+                }
+            });
+        if !seg_clean {
+            let _ = write_segment(ctx, &mids[i], 2 * RR_PER_ROUND, &stay[i]);
+        }
+    }
+}
+
 /// 按名次写第三轮分组（可重复调用；只在槽位未开打时调用）。
 pub(crate) fn apply_card_groups(
     ctx: &mut StableServerCtx<'_>,
@@ -1767,7 +1841,7 @@ pub(crate) fn notify_card_results(
 ) {
     if results.is_empty() {
         let content =
-            String::from("KPL 第二轮卡位赛未能在第三轮开打前完成，第三轮按第二轮名次分组。\n");
+            String::from("KPL 第二轮卡位赛未能在第三轮开打前完成，第三轮维持第二轮原分组。\n");
         for tid in all_real_kpl_team_ids(ctx) {
             ctx.news_push(tid, "KPL 卡位赛结果", &content, "KPL");
         }
@@ -1873,15 +1947,14 @@ pub(crate) fn maybe_cards(ctx: &mut StableServerCtx<'_>) {
         let Some(b_rank) = saved_rank(ctx, cids[2], 2) else {
             return;
         };
+        let Some(stay) = round2_stay_groups(&s_rank, &a_rank, &b_rank) else {
+            return;
+        };
         let Some((prov_s, prov_a, prov_b)) = new_groups(2, &s_rank, &a_rank, &b_rank) else {
             return;
         };
-        let provisional = [prov_s, prov_a, prov_b];
-        // ① 先把临时第三轮分组落盘（保证 3/17 第三轮能开打）
-        apply_card_groups(ctx, &cids, &mids, &provisional, season_tag);
-        // ② 旧的两轮标练习赛（赛程页尽量不再显示旧组对阵）
-        mark_practice_slots(ctx, &mids, 2 * RR_PER_ROUND);
-        // ③ 借 4 场孤儿 Match 改成 BO7
+        let fallback_provisional = [prov_s, prov_a, prov_b];
+        // ① 先检查孤儿 Match 与排期空档（绝不在布置卡位赛前提前把 A1/A2 搬进 S 组）
         let pairs = [
             (s_rank[4], a_rank[1]), // S5 vs A2
             (s_rank[5], a_rank[0]), // S6 vs A1
@@ -1889,10 +1962,6 @@ pub(crate) fn maybe_cards(ctx: &mut StableServerCtx<'_>) {
             (a_rank[5], b_rank[0]), // A6 vs B1
         ];
         let card_mids = find_orphan_matches(ctx, 4);
-        if card_mids.len() != 4 {
-            ctx.save_set_string(&done_key, "1");
-            return;
-        }
         // 日期：第三轮首场前 4 天开始，但不能早于当前最新已打日期 +1。
         // 三组取最早的那个第三轮首场日，保证三个容器开打前 4 场都结束。
         let r3_day = mids
@@ -1922,16 +1991,22 @@ pub(crate) fn maybe_cards(ctx: &mut StableServerCtx<'_>) {
         for k in 0..4 {
             dates.push(shift_day(&start_day, k as i64));
         }
-        // 安全阀：4 场必须全部排在第三轮首场之前，否则又会出现「打 1 场第三轮
-        // 就开打、卡位赛被放弃」的情况。没有空档就跳过卡位赛（保留临时分组）。
+        // 安全阀：缺孤儿槽位或 4 场排不下第三轮首场前时，才跳过卡位赛并回退到直接按名次升降。
         let no_room = r3_day
             .as_ref()
             .map(|r3| dates.last().map_or(true, |d| d.as_str() >= r3.as_str()))
             .unwrap_or(false);
-        if no_room {
+        if card_mids.len() != 4 || no_room {
+            apply_card_groups(ctx, &cids, &mids, &fallback_provisional, season_tag);
+            mark_practice_slots(ctx, &mids, 2 * RR_PER_ROUND);
             ctx.save_set_string(&done_key, "1");
+            ctx.save_set_string(&format!("regroup_done_{}_2", season_tag), "1");
             return;
         }
+        // ② 正常排入 4 场 BO7 卡位赛：打完前维持第二轮原分组（S5/S6 留 S、A1/A2 留 A、B1/B2 留 B）
+        keep_round2_groups_during_cards(ctx, &cids, &mids, &stay);
+        // ③ 旧的两轮标练习赛（赛程页尽量不再显示旧组对阵）
+        mark_practice_slots(ctx, &mids, 2 * RR_PER_ROUND);
         for (i, &mid) in card_mids.iter().enumerate() {
             let (x, y) = pairs[i];
             let date = format!("{}T19:00:00", dates[i]);
@@ -2023,6 +2098,17 @@ pub(crate) fn maybe_cards(ctx: &mut StableServerCtx<'_>) {
     let want_card_nw = CARD_NEED_WIN.to_string();
     for &mid in &card_mids {
         set_need_win(ctx, mid, &want_card_nw);
+    }
+    // 同步守护窗口期分组归属与积分表：清除引擎因卡位赛挂在 S 容器写入的外组临时胜负，
+    // 并自动自愈 v2.4.0 旧档中在卡位赛前已被提前搬进 S 组的 A1/A2（及搬进 A 组的 B1/B2）。
+    if let (Some(s_rank), Some(a_rank), Some(b_rank)) = (
+        saved_rank(ctx, cids[0], 2),
+        saved_rank(ctx, cids[1], 2),
+        saved_rank(ctx, cids[2], 2),
+    ) {
+        if let Some(stay) = round2_stay_groups(&s_rank, &a_rank, &b_rank) {
+            keep_round2_groups_during_cards(ctx, &cids, &mids, &stay);
+        }
     }
 }
 
