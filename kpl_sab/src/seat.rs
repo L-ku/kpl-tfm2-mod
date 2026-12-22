@@ -799,7 +799,8 @@ pub(crate) fn seat_kgl_comp(ctx: &StableServerCtx<'_>) -> Option<usize> {
         if total == 0 || votes * 2 <= total {
             continue;
         }
-        let rank: u8 = match (is_finalized(ctx, cid), season_over(ctx, &mids)) {
+        let kgl_done = !mids.is_empty() && mids.iter().all(|&m| is_played(ctx, m));
+        let rank: u8 = match (is_finalized(ctx, cid), kgl_done) {
             (false, false) => 0,
             (false, true) => 1,
             (true, _) => 2,
@@ -1001,11 +1002,12 @@ pub(crate) fn maybe_seat_tournament(ctx: &mut StableServerCtx<'_>) {
     let Some(kgl_mids) = comp_mids(ctx, kgl_cid) else {
         return;
     };
-    if !season_over(ctx, &kgl_mids) {
-        let played = rr_played(ctx, &kgl_mids);
+    let kgl_total = kgl_mids.len();
+    if kgl_total == 0 || kgl_mids.iter().any(|&m| !is_played(ctx, m)) {
+        let played = kgl_mids.iter().filter(|&&m| is_played(ctx, m)).count();
         ctx.save_set_string(
             "kpl_diag_seat",
-            &format!("tag={tag} 等 K甲 常规赛打完 ({played}/45, cid={kgl_cid})"),
+            &format!("tag={tag} 等 K甲 常规赛打完 ({played}/{kgl_total}, cid={kgl_cid})"),
         );
         return;
     }
@@ -1047,13 +1049,21 @@ pub(crate) fn maybe_seat_tournament(ctx: &mut StableServerCtx<'_>) {
         // 夏季总决赛晚于 CN 结束时，只按 CN 日期算出的席位赛会落到过去日期，同时夏季总决赛后
         // `SeasonTail` 预留了 6 天空档（`TAIL_GAP_AFTER_SUMMER = 6`），次日正好稳落空档内。
         let mut cn_latest = String::new();
-        for v in [&s_mids, &a_mids, &b_mids, &kgl_mids] {
+        for v in [&s_mids, &a_mids, &b_mids] {
             for &m in v.iter().take(45) {
                 let d = match_date(ctx, m);
                 if let Some(day) = d.get(..10) {
                     if !day.starts_with("2099") && day > cn_latest.as_str() {
                         cn_latest = day.to_string();
                     }
+                }
+            }
+        }
+        for &m in &kgl_mids {
+            let d = match_date(ctx, m);
+            if let Some(day) = d.get(..10) {
+                if !day.starts_with("2099") && day > cn_latest.as_str() {
+                    cn_latest = day.to_string();
                 }
             }
         }

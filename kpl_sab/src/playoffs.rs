@@ -320,10 +320,77 @@ pub(crate) fn publish_qual_board(ctx: &mut StableServerCtx<'_>) {
 /// SAB 各组当前积分表的存档键（「综合赛制」面板的常规赛页）。
 pub(crate) const SAB_BOARD_KEY: &str = "kpl_sab_board";
 
+/// 统一季后赛结束后 `S.standings` 恢复版本标记：
+/// - `"1"`（v2.4.0/v2.4.1）：S 组 6 队真实战绩 + A1–A4 以 0-0 填入后 4 席；一旦 A1–A4 打进
+///   统一季后赛前 6，引擎 `comp_ranking(TACC)`（`0x14c2660`）在 rank 7..10 读到 `sorted_standings[6..10]`
+///   会与前 6 名撞重并硬中断，只返回 6–9 队，进而引发 5/4 抽签东部挑战者杯少队（15 队）错乱；
+/// - `"2"`（v2.4.2+）：按统一季后赛真实 1–10 名写入全部 10 支季后赛队（1–6 名胜场严格高于 7–10 名，
+///   `sorted_standings[6..10]` 精确等于 7–10 名且与前 6 名零重叠），引擎 `comp_ranking(TACC)`
+///   100% 返回完整 10 队，同时将 S 组真实第三轮常规赛战绩永久留存在 `po_s_r3_standings_{tag}` 供面板显示。
+pub(crate) const S_STANDINGS_POST_PO_VER: &str = "2";
+
+/// 纯逻辑：为统一季后赛完赛后的 `TACC.standings` 构造无撞重 10 队积分表。
+///
+/// - 保留全部 10 支季后赛参赛队（含 A 组队），确保 A 组夺冠/前名次仍正常计入奖杯柜与赞助结算；
+/// - 按 `ranking[0..10]`（统一季后赛官方 1–10 名）赋予严格递减的 `win = 10..=1`、`lose = 0..=9`、
+///   `set_win = win * 3`、`set_lose = lose * 3`（保留 `bak_json` 中已有的 `kill`/`death`/`assist` 等统计），
+///   使引擎 `sorted_standings[0..6]` 恒为前 6 名、`sorted_standings[6..10]` 恒为 7–10 名且与
+///   `TACC.playoffs` 前 6 名零重叠，彻底消除 `comp_ranking(TACC)` 撞重硬中断。
+pub(crate) fn build_post_playoff_s_standings_json(bak_json: &str, ranking: &[usize]) -> Option<String> {
+    if ranking.len() != 10 {
+        return None;
+    }
+    let mut uniq = HashSet::with_capacity(10);
+    if !ranking.iter().all(|&t| uniq.insert(t)) {
+        return None;
+    }
+    let mut existing: HashMap<usize, Vec<(String, JVal)>> = HashMap::new();
+    if let Some(JVal::Obj(entries)) = jval_parse(bak_json) {
+        for (k, v) in entries {
+            if let (Ok(tid), JVal::Obj(fields)) = (k.parse::<usize>(), v) {
+                existing.insert(tid, fields);
+            }
+        }
+    }
+    let set_field = |fields: &mut Vec<(String, JVal)>, name: &str, val: i64| {
+        if let Some((_, v)) = fields.iter_mut().find(|(k, _)| k == name) {
+            *v = JVal::Int(val);
+        } else {
+            fields.push((name.to_string(), JVal::Int(val)));
+        }
+    };
+    let mut rows: Vec<(usize, JVal)> = Vec::with_capacity(10);
+    for (idx, &tid) in ranking.iter().enumerate() {
+        let w = (10 - idx) as i64;
+        let l = idx as i64;
+        let mut fields = existing.remove(&tid).unwrap_or_else(|| {
+            vec![
+                ("assist".into(), JVal::Int(0)),
+                ("death".into(), JVal::Int(0)),
+                ("kill".into(), JVal::Int(0)),
+                ("lose".into(), JVal::Int(0)),
+                ("set_lose".into(), JVal::Int(0)),
+                ("set_win".into(), JVal::Int(0)),
+                ("win".into(), JVal::Int(0)),
+            ]
+        });
+        set_field(&mut fields, "win", w);
+        set_field(&mut fields, "lose", l);
+        set_field(&mut fields, "set_win", w * 3);
+        set_field(&mut fields, "set_lose", l * 3);
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.push((tid, JVal::Obj(fields)));
+    }
+    rows.sort_by_key(|(tid, _)| *tid);
+    let out_entries: Vec<(String, JVal)> = rows
+        .into_iter()
+        .map(|(tid, v)| (tid.to_string(), v))
+        .collect();
+    Some(jval_to_string(&JVal::Obj(out_entries)))
+}
+
 /// 纯逻辑：Day 7 总决赛结束后恢复 `S.standings` 时，保留 S 组 6 支真队真实常规赛战绩，
-/// 同时用季后赛 4 支 A 组战队（`a_top4`）替代 4 支挂名队填入后 4 席。
-/// 这样 A 组黑马夺冠/亚军也能 100% 记入球队奖杯柜并正常触发赞助商夺冠/名次奖金，
-/// 且 `S.standings` 保持满 10 队，不会被 `maybe_restore_fillers` 回写挂名队。
+/// 同时用季后赛 4 支 A 组战队（`a_top4`）替代 4 支挂名队填入后 4 席（仅在 `final_ranking` 不可用时作兜底）。
 pub(crate) fn restore_s_standings_with_a_playoff_teams(
     bak_json: &str,
     a_top4: &[usize],
@@ -406,9 +473,13 @@ pub(crate) fn publish_sab_board(ctx: &mut StableServerCtx<'_>) {
         } else {
             3
         };
-        // Day 7 总决赛前临时替换 S.standings 时，优先从备份恢复真实 S 组常规赛积分，避免面板抖动。
+        // Day 7 总决赛前临时替换或赛后写入无撞重 10 队排名表时，优先从常规赛第三轮快照
+        // (`po_s_r3_standings_{tag}` / `po_s_standings_bak_{tag}`) 恢复真实 S 组常规赛积分，避免面板抖动或失真。
         let s_bak_rows = s_tag
-            .and_then(|tag| ctx.save_get_string(&format!("po_s_standings_bak_{}", tag)))
+            .and_then(|tag| {
+                ctx.save_get_string(&format!("po_s_r3_standings_{}", tag))
+                    .or_else(|| ctx.save_get_string(&format!("po_s_standings_bak_{}", tag)))
+            })
             .map(|j| {
                 let mut rows = parse_standings(&j);
                 let filler: HashMap<usize, bool> = rows
@@ -1387,12 +1458,16 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
             set_comp_playoffs(ctx, c.s, &want);
 
             let bak_key = format!("po_s_standings_bak_{}", tag);
+            let r3_key = format!("po_s_r3_standings_{}", tag);
             let armed_key = format!("native_prize_armed_{}", tag);
             if ctx.save_get_string(&bak_key).is_none() {
                 if let Some(raw_st) =
                     ctx.record_get_json(RecordKindV1::LeagueCompetition, c.s, "standings")
                 {
                     ctx.save_set_string(&bak_key, &raw_st);
+                    if ctx.save_get_string(&r3_key).is_none() {
+                        ctx.save_set_string(&r3_key, &raw_st);
+                    }
                 }
             }
             if ctx.save_get_string(&bak_key).is_some() {
@@ -1422,14 +1497,41 @@ pub(crate) fn maybe_playoffs(ctx: &mut StableServerCtx<'_>) {
         }
     }
 
-    // 15 场全部结束后：恢复 S.standings（保留 S6 真实战绩 + A1–A4 替挂名队入后 4 席，
-    // 确保 A 组队夺冠也能 100% 拿奖杯并触发赞助商奖金）、清空 A/B 组 playoffs 再 finalize、
-    // 编码 S、推新闻与结算公告。
+    // 15 场全部结束后：
+    //   1. 将 S 组真实第三轮战绩永久留存在 `po_s_r3_standings_{tag}` 供面板展示；
+    //   2. 按统一季后赛真实 1–10 名重写 `S.standings`（v2 无撞重格式：前 6 名胜场严格高于 7–10 名），
+    //      既确保 A 组队夺冠也能 100% 拿奖杯并触发赞助奖金，又彻底消除引擎 `comp_ranking(TACC)`
+    //      在 rank 7..10 撞重硬中断只返回 6–9 队（导致 5/4 东部挑战者杯 15 队错乱）的根因；
+    //      旧版已落盘 `"1"` 的存档读档时也会自动自愈升级到 `"2"`；
+    //   3. 清空 A/B 组 playoffs 再 finalize、编码 S、推新闻与结算公告。
     if all_done {
         let bak_key = format!("po_s_standings_bak_{}", tag);
+        let r3_key = format!("po_s_r3_standings_{}", tag);
         let restored_key = format!("po_s_standings_restored_{}", tag);
-        if ctx.save_get_string(&restored_key).is_none() {
-            if let Some(bak) = ctx.save_get_string(&bak_key) {
+        if ctx.save_get_string(&restored_key).as_deref() != Some(S_STANDINGS_POST_PO_VER) {
+            let bak_opt = ctx.save_get_string(&bak_key);
+            let cur_opt = ctx.record_get_json(RecordKindV1::LeagueCompetition, c.s, "standings");
+            if ctx.save_get_string(&r3_key).is_none() {
+                if let Some(src) = bak_opt.as_deref().or(cur_opt.as_deref()) {
+                    ctx.save_set_string(&r3_key, src);
+                }
+            }
+            let stat_src = bak_opt
+                .as_deref()
+                .or(cur_opt.as_deref())
+                .unwrap_or("{}");
+            if let Some(ranking) = final_ranking(ctx, &po_mids) {
+                if let Some(clean_st) = build_post_playoff_s_standings_json(stat_src, &ranking) {
+                    if cur_opt.as_deref().map(str::trim) != Some(clean_st.as_str()) {
+                        rec_set_json(ctx, RecordKindV1::LeagueCompetition, c.s, "standings", &clean_st);
+                    }
+                    ctx.save_set_string(&restored_key, S_STANDINGS_POST_PO_VER);
+                    if bak_opt.is_some() {
+                        ctx.save_remove_key(&bak_key);
+                    }
+                }
+            } else if let Some(bak) = bak_opt {
+                // 极端旧档 `final_ranking` 暂不可用时的降级兜底（不标 v2，待可用后自动升级）。
                 let merged =
                     restore_s_standings_with_a_playoff_teams(&bak, &a_rank[..4], &fillers);
                 rec_set_json(ctx, RecordKindV1::LeagueCompetition, c.s, "standings", &merged);

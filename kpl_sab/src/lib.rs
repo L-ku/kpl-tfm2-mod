@@ -6,6 +6,19 @@
 //! names (avoids duplicates / wrong-team assignments).
 //!
 //!
+//! 2.4.2 (2026-12-22): 根治春季/秋季国际杯错乱与「东部挑战者杯只有 15 个队」的引擎+模组全链路 bug：
+//!   - 根治 `TACC`（S 组）赛后积分表撞重导致引擎 `comp_ranking(TACC)` 硬中断（只返回 6–9 队，进而触发
+//!     5/4 抽签东部挑战者杯 15 队/非 16 队兜底破坏瑞士轮）：Day 7 总决赛后改为按统一季后赛真实 1–10 名
+//!     写入无撞重 10 队积分表（`S_STANDINGS_POST_PO_VER = "2"`，兼容旧档自动自愈），同时把 S 组真实第三轮
+//!     常规赛战绩永久留存在 `po_s_r3_standings_{tag}` 供综合赛制面板显示；
+//!   - 根治 `TACC`(region 1) 与 `TACJ2`(region 5) 跨区重队导致瑞士轮 `team_seeds`/`groups[0]` 坍缩成 15 队、
+//!     第 2 轮奇数桶配对瘫痪：`rr_all_pairs` / `sync_unplayed_kgl_comp` / `make_single_rr` / `seat` 全面兼容
+//!     11 队自建队 Expansion 模式 K甲（90→55 场、11 轮单循环），增加 `sanitize_kgl_standings_overlap` 清理
+//!     已完赛 K甲 跨区残队；
+//!   - 新增赛前 Mode-2 瑞士轮 15→16 自愈（`heal_swiss_dup_15_to_16`），补齐春季 `cn_spring_rank_before` 的 K甲
+//!     尾部兜底与秋季 `Pool::Annual` 的东区不足 16 队补齐（`extend_challenger_fallback`），扩展
+//!     `maybe_swap_cup_fillers` 跨杯查重覆盖 K甲/自建队，并在 `kpl_diag_chall` 输出各赛区席位分布诊断。
+//!
 //! 2.4.1 (2026-12-21): 修复第二轮卡位赛未开打前 A1/A2 提前出现在 S 组（及 B1/B2 提前出现在 A 组）的 bug：
 //!   - `maybe_cards` 布置卡位赛阶段不再用 `new_groups(2)` 提前搬队，改为维持第二轮原分组（S5/S6 留 S、A1/A2 留 A、
 //!     B1/B2 留 B），仅在 4 场 BO7 全部打完后按真实胜负搬队与重写第三轮赛程；窗口期内同步清理引擎写入 S 容器的
@@ -254,8 +267,9 @@ impl StableServerExtension for KplNaming {
         // **必须排在 `maybe_draw_groups` 之前**：抽签按当时的 `seat_of`/`temp_holders`
         // 取 18 支席位队；席位赛换人若排在抽签之后，下一季抽签就会用旧名单。
         maybe_seat_tournament(ctx);
-        // 新档进档：本档还没开打就抽签（18 真队随机分一组/二组/三组）。
+        // 新档进档：本档还没开打就抽签（18 真队随机分一组/二组/三组），并同步未开打的 K甲 容器（兼容 10/11 队）。
         maybe_draw_groups(ctx);
+        sync_unplayed_kgl_comp(ctx);
         // 显示层：读档时按当前轮次对齐「一组/二组/三组」或「S/A/B」。
         sync_display_names(ctx);
         lap("draw+sync", &mut t);
@@ -263,6 +277,7 @@ impl StableServerExtension for KplNaming {
         lap("make_single_rr", &mut t);
         make_sab_r6(ctx);
         strip_fillers_all(ctx);
+        sanitize_kgl_standings_overlap(ctx);
         lap("sab_r6+strip", &mut t);
         maybe_normalize_dates(ctx);
         lap("normalize_dates", &mut t);
@@ -461,10 +476,12 @@ impl StableServerExtension for KplNaming {
                     // 还没结算（极端情况：滚动事件先到），这里补一次；已 done 则原地返回。
                     maybe_seat_tournament(ctx);
                     maybe_draw_groups(ctx);
+                    sync_unplayed_kgl_comp(ctx);
                     sync_display_names(ctx);
                     make_single_rr(ctx);
                     make_sab_r6(ctx);
                     strip_fillers_all(ctx);
+                    sanitize_kgl_standings_overlap(ctx);
                     maybe_normalize_dates(ctx);
                     maybe_reset_rounds(ctx);
                     maybe_regroup(ctx);
@@ -488,6 +505,7 @@ impl StableServerExtension for KplNaming {
             maybe_cards(ctx);
             maybe_playoffs(ctx);
             maybe_restore_fillers(ctx);
+            sanitize_kgl_standings_overlap(ctx);
             // 席位赛：布置/结算都只由 `MatchFinished` 事件推进（每批事件一次，
             // 幂等键挡重复），不放进每 tick 路径 —— 它要扫 45×3+K甲 的 is_played。
             maybe_seat_tournament(ctx);
@@ -654,7 +672,7 @@ impl StableServerExtension for KplNaming {
 }
 
 fn init(host: &StableHost) -> StableMod {
-    host.log(LogLevel::Info, "[kpl_sab] naming + 5ban + master-rotation + honors-gala + cn-unify v2.4.1 loaded");
+    host.log(LogLevel::Info, "[kpl_sab] naming + 5ban + master-rotation + honors-gala + cn-unify v2.4.2 loaded");
     let mut decl = StableMod::new("kpl_sab");
     decl.set_server_extension(KplNaming);
     decl.add_draft_score_hook(RotDraftObserver);

@@ -199,11 +199,43 @@ pub(crate) fn cn_spring_rank_before(
         }
         break;
     }
-    // 终极兜底：确保全部 18 支真 KPL 队都在列表尾部，绝不因缺 1 队触发 Mismatch。
+    // 终极兜底：先确保全部 18 支真 KPL 队都在列表尾部，再追加 K甲（TACJ2）排名队作最后防线，
+    // 绝不因极端席位分配（CN+K甲 超过 18 席）触发 Mismatch。
     for t in all_real_kpl_team_ids(ctx) {
         push_unique(t);
     }
+    for t in kgl_fallback_teams(ctx) {
+        push_unique(t);
+    }
     Some((source, rank))
+}
+
+/// K甲（`TACJ2`）真实战队列表（按最新 K甲 积分榜排序 + 其余 K甲 队兜底，排除 S/A/B 席位队与挂名队）。
+pub(crate) fn kgl_fallback_teams(ctx: &StableServerCtx<'_>) -> Vec<usize> {
+    let Some(kgl_lid) = league_id_by_name(ctx, "TACJ2") else {
+        return Vec::new();
+    };
+    let mut out: Vec<usize> = Vec::new();
+    if let Some(kgl_cid) = seat_kgl_comp(ctx) {
+        for t in seat_kgl_ranked(ctx, kgl_cid, kgl_lid) {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    }
+    let mut rest: Vec<usize> = ctx
+        .record_ids(RecordKindV1::Team)
+        .into_iter()
+        .filter(|&t| {
+            !out.contains(&t)
+                && team_league(ctx, t) == Some(kgl_lid)
+                && !seat_is_real(seat_of(ctx, t))
+                && seat_of(ctx, t) != Seat::Filler12
+        })
+        .collect();
+    rest.sort_unstable();
+    out.extend(rest);
+    out
 }
 
 /// 所有 CN 的 S 组（TACC）容器 id，**含已结束的历史届**。
@@ -618,7 +650,8 @@ pub(crate) fn maybe_swap_cup_fillers(ctx: &mut StableServerCtx<'_>) {
                 .copied()
                 .collect()
         };
-        for &t in ordered_rank.iter().chain(all_real.iter()) {
+        let kgl_fb = kgl_fallback_teams(ctx);
+        for &t in ordered_rank.iter().chain(all_real.iter()).chain(kgl_fb.iter()) {
             if !window_used.contains(&t) && !cands.contains(&t) {
                 cands.push(t);
             }
@@ -627,7 +660,8 @@ pub(crate) fn maybe_swap_cup_fillers(ctx: &mut StableServerCtx<'_>) {
         let mut ci = 0usize;
         let mut map: Vec<(usize, usize)> = Vec::new();
         for &t in &seats[idx].teams {
-            let dup = seat_is_real(seat_of(ctx, t)) && higher_assigned.contains(&t);
+            let dup = (seat_is_real(seat_of(ctx, t)) || team_is_cn(ctx, t))
+                && higher_assigned.contains(&t);
             if !(is_cn_filler(ctx, t) || dup) {
                 continue;
             }
@@ -1416,6 +1450,280 @@ pub(crate) fn region_is_west(r: i64) -> bool {
     r == 2 || r == 3 || r == 4
 }
 
+/// 秋季挑战者杯（`Pool::Annual`）候选池不足 `limit` 时的同半球兜底补齐：
+/// 年总积分榜不含 K甲（`TACJ2`）且低分队可能缺席，扣除年总 16 强后东区可能不足 16 队。
+/// 此处按「剩余真 KPL 队 → K甲 排名队 → 同半球其它一级联赛队」顺序补足，排除 `final16` 与挂名队。
+pub(crate) fn extend_challenger_fallback(
+    ctx: &StableServerCtx<'_>,
+    want: &mut Vec<usize>,
+    final16: &[usize],
+    east: bool,
+    limit: usize,
+) {
+    if want.len() >= limit {
+        return;
+    }
+    let in_final: HashSet<usize> = final16.iter().copied().collect();
+    let fillers: HashSet<usize> = filler_ids(ctx).into_iter().collect();
+    let mut try_push = |t: usize| {
+        if want.len() < limit
+            && !in_final.contains(&t)
+            && !fillers.contains(&t)
+            && !want.contains(&t)
+        {
+            want.push(t);
+        }
+    };
+    if east {
+        for t in all_real_kpl_team_ids(ctx) {
+            try_push(t);
+        }
+        for t in kgl_fallback_teams(ctx) {
+            try_push(t);
+        }
+    }
+    let mut d0_lids: HashSet<usize> = HashSet::new();
+    for lid in ctx.record_ids(RecordKindV1::League) {
+        let div_ok = ctx
+            .record_get_json(RecordKindV1::League, lid, "division")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            == Some(0);
+        let reg_ok = league_region(ctx, lid).map_or(false, |r| {
+            if east {
+                region_is_east(r)
+            } else {
+                region_is_west(r)
+            }
+        });
+        if div_ok && reg_ok {
+            d0_lids.insert(lid);
+        }
+    }
+    let mut extra: Vec<usize> = ctx
+        .record_ids(RecordKindV1::Team)
+        .into_iter()
+        .filter(|&t| team_league(ctx, t).map_or(false, |l| d0_lids.contains(&l)))
+        .collect();
+    extra.sort_unstable();
+    for t in extra {
+        try_push(t);
+    }
+}
+
+/// 纯逻辑：检测 0.8.0 瑞士轮杯赛的「跨区重复队坍缩为 15 队」异常（Mode 2）。
+///
+/// 触发机理：引擎 `0x1b9cde0` 拼出 16 项 `entries`（含 1 支同时出现在 `TACC` 与 `TACJ2` 的重复队），
+/// 插入 `team_seeds`/`groups[0]` 两个 `HashMap` 时同 key 覆盖 → 坍缩成 15 队，而 R1 仍生成 8 场
+/// （该重复队在 R1 出现 2 次，其余 14 队各 1 次），随后的 R2（`0x1b9a560`）因奇数战绩桶直接瘫痪。
+///
+/// 命中全部严格前置条件时返回 `Some((dup_tid, second_mid, second_side /* 1 or 2 */, next_seed))`。
+pub(crate) fn detect_swiss_dup15(
+    seeds_json: &str,
+    groups_json: &str,
+    match_sides: &[(usize, usize, usize)],
+) -> Option<(usize, usize, usize, i64)> {
+    if match_sides.len() != 8 {
+        return None;
+    }
+    let Some(JVal::Obj(seed_entries)) = jval_parse(seeds_json) else {
+        return None;
+    };
+    if seed_entries.len() != 15 {
+        return None;
+    }
+    let mut seed_set: HashSet<usize> = HashSet::with_capacity(15);
+    let mut max_seed: i64 = 0;
+    for (k, v) in &seed_entries {
+        let tid = k.parse::<usize>().ok()?;
+        if !seed_set.insert(tid) {
+            return None;
+        }
+        if let Some(sv) = v.as_i64() {
+            max_seed = max_seed.max(sv);
+        }
+    }
+    let Some(JVal::Arr(groups)) = jval_parse(groups_json) else {
+        return None;
+    };
+    if groups.len() != 1 {
+        return None;
+    }
+    let JVal::Obj(ref g_entries) = groups[0] else {
+        return None;
+    };
+    if g_entries.len() != 15 {
+        return None;
+    }
+    let mut g_set: HashSet<usize> = HashSet::with_capacity(15);
+    for (k, _) in g_entries {
+        let tid = k.parse::<usize>().ok()?;
+        g_set.insert(tid);
+    }
+    if g_set != seed_set {
+        return None;
+    }
+
+    let mut counts: HashMap<usize, usize> = HashMap::with_capacity(15);
+    let mut second_occ: Option<(usize, usize, usize)> = None;
+    for &(mid, t1, t2) in match_sides {
+        for (side, tid) in [(1usize, t1), (2usize, t2)] {
+            if !seed_set.contains(&tid) {
+                return None;
+            }
+            let c = counts.entry(tid).or_insert(0);
+            *c += 1;
+            if *c == 2 {
+                if second_occ.is_some() {
+                    return None; // 多于 1 个重复队，不盲修
+                }
+                second_occ = Some((tid, mid, side));
+            } else if *c > 2 {
+                return None;
+            }
+        }
+    }
+    if counts.len() != 15 {
+        return None;
+    }
+    let (dup_tid, second_mid, second_side) = second_occ?;
+    Some((dup_tid, second_mid, second_side, (max_seed + 1).max(16)))
+}
+
+/// 纯逻辑：向 `team_seeds` JSON 对象插入新队种子（按数字键升序排列）。
+pub(crate) fn insert_seed_entry(seeds_json: &str, new_tid: usize, seed: i64) -> Option<String> {
+    let JVal::Obj(mut entries) = jval_parse(seeds_json)? else {
+        return None;
+    };
+    let key = new_tid.to_string();
+    if entries.iter().any(|(k, _)| k == &key) {
+        return None;
+    }
+    entries.push((key, JVal::Int(seed)));
+    entries.sort_by(|a, b| {
+        let ka = a.0.parse::<usize>().ok();
+        let kb = b.0.parse::<usize>().ok();
+        match (ka, kb) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => a.0.cmp(&b.0),
+        }
+    });
+    Some(jval_to_string(&JVal::Obj(entries)))
+}
+
+/// 纯逻辑：向未开打的 0.8.0 单组瑞士轮 `groups` JSON（`[{...}]`）补入第 16 支队，
+/// 直接克隆现有未开打条目的精确数据结构，保证与引擎 serde schema 100% 一致。
+pub(crate) fn insert_swiss_group_entry(groups_json: &str, new_tid: usize) -> Option<String> {
+    let JVal::Arr(mut groups) = jval_parse(groups_json)? else {
+        return None;
+    };
+    if groups.len() != 1 {
+        return None;
+    }
+    let JVal::Obj(ref mut entries) = groups[0] else {
+        return None;
+    };
+    let key = new_tid.to_string();
+    if entries.is_empty() || entries.iter().any(|(k, _)| k == &key) {
+        return None;
+    }
+    let template = entries[0].1.clone();
+    entries.push((key, template));
+    entries.sort_by(|a, b| {
+        let ka = a.0.parse::<usize>().ok();
+        let kb = b.0.parse::<usize>().ok();
+        match (ka, kb) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => a.0.cmp(&b.0),
+        }
+    });
+    Some(jval_to_string(&JVal::Arr(groups)))
+}
+
+/// 赛前自愈：若未开打的挑战者杯容器处于「跨区重队坍缩为 15 队（R1 8 场含 1 支重复队）」状态，
+/// 自动将重复队的第 2 次出场替换为同半球未参赛候补队，并补齐 `team_seeds` 与 `groups[0]` 到 16 队，
+/// 使瑞士轮第 2–5 轮（`0x1b9a560`）恢复正常偶数配对。
+pub(crate) fn heal_swiss_dup_15_to_16(
+    ctx: &mut StableServerCtx<'_>,
+    cid: usize,
+    east: bool,
+    first_day: &str,
+    gms: &[usize],
+    tms: &[usize],
+) -> Option<(usize, usize)> {
+    if gms.len() != 8
+        || gms
+            .iter()
+            .chain(tms.iter())
+            .any(|&m| match_has_any_set(ctx, m))
+    {
+        return None;
+    }
+    let seeds_json = ctx.record_get_json(RecordKindV1::TournamentCompetition, cid, "team_seeds")?;
+    let groups_json = ctx.record_get_json(RecordKindV1::TournamentCompetition, cid, "groups")?;
+    let mut sides: Vec<(usize, usize, usize)> = Vec::with_capacity(8);
+    for &mid in gms {
+        let t1 = concrete_team(ctx, mid, "team1")?;
+        let t2 = concrete_team(ctx, mid, "team2")?;
+        sides.push((mid, t1, t2));
+    }
+    let (dup_tid, second_mid, second_side, next_seed) =
+        detect_swiss_dup15(&seeds_json, &groups_json, &sides)?;
+
+    // 收集已占用队（本容器 15 队 + 同窗口 Masters / Champions 参赛队）与挂名队
+    let mut used: HashSet<usize> = json_num_keys(&seeds_json).into_iter().collect();
+    for other_cid in masters_comps(ctx).into_iter().chain(champions_comps(ctx)) {
+        let od = comp_first_day(ctx, other_cid);
+        if cups_in_same_window(Some(first_day), od.as_deref()) {
+            if let Some(ps) = masters_participants(ctx, other_cid) {
+                used.extend(ps);
+            }
+        }
+    }
+    let fillers: HashSet<usize> = filler_ids(ctx).into_iter().collect();
+
+    let mut cands: Vec<usize> = Vec::new();
+    if east {
+        if let Some((_, spring_rank)) = cn_spring_rank_before(ctx, first_day) {
+            cands.extend(spring_rank);
+        }
+        cands.extend(all_real_kpl_team_ids(ctx));
+        cands.extend(kgl_fallback_teams(ctx));
+    }
+    let excl: Vec<usize> = used.iter().copied().collect();
+    let cand_limit = cands.len() + 4;
+    extend_challenger_fallback(ctx, &mut cands, &excl, east, cand_limit);
+    let new_tid = cands
+        .into_iter()
+        .find(|t| !used.contains(t) && !fillers.contains(t))?;
+
+    let new_seeds = insert_seed_entry(&seeds_json, new_tid, next_seed)?;
+    let new_groups = insert_swiss_group_entry(&groups_json, new_tid)?;
+    let side_field = if second_side == 1 { "team1" } else { "team2" };
+    if !match_set_side_json(ctx, second_mid, side_field, &format!("{{\"Normal\":{new_tid}}}")) {
+        return None;
+    }
+    rec_set_json(ctx, RecordKindV1::TournamentCompetition, cid, "team_seeds", &new_seeds);
+    rec_set_json(ctx, RecordKindV1::TournamentCompetition, cid, "groups", &new_groups);
+    Some((dup_tid, new_tid))
+}
+
+/// 诊断用：统计容器 `team_seeds` 的队数与各赛区（`region_id`）席位分布，如 `16队[r0=6,r1=4,r5=6]`。
+pub(crate) fn describe_cup_regions(ctx: &StableServerCtx<'_>, cid: usize) -> String {
+    let cur = ctx
+        .record_get_json(RecordKindV1::TournamentCompetition, cid, "team_seeds")
+        .map(|j| json_num_keys(&j))
+        .unwrap_or_default();
+    let mut by_reg: HashMap<i64, usize> = HashMap::new();
+    for &t in &cur {
+        let r = team_region(ctx, t).unwrap_or(-1);
+        *by_reg.entry(r).or_insert(0) += 1;
+    }
+    let mut pairs: Vec<(i64, usize)> = by_reg.into_iter().collect();
+    pairs.sort_unstable_by_key(|(r, _)| *r);
+    let parts: Vec<String> = pairs.into_iter().map(|(r, c)| format!("r{r}={c}")).collect();
+    format!("{}队[{}]", cur.len(), parts.join(","))
+}
+
 /// 挑出挑战者杯的候选队（**纯逻辑**，可直接单测）。
 ///
 /// 输入是已按积分降序排好的年总积分榜；按顺序取「不在年总 16 队、且赛区匹配」
@@ -1556,7 +1864,7 @@ pub(crate) fn maybe_write_challengers(ctx: &mut StableServerCtx<'_>) {
                 continue;
             };
             // 容器实际队数（用户 2026-12-18：「游戏本身东部有几个队就按几个队来」）。
-            let n_slots = ctx
+            let mut n_slots = ctx
                 .record_get_json(RecordKindV1::TournamentCompetition, cid, "team_seeds")
                 .map(|j| json_num_keys(&j).len())
                 .unwrap_or(0);
@@ -1564,6 +1872,19 @@ pub(crate) fn maybe_write_challengers(ctx: &mut StableServerCtx<'_>) {
                 all_locked = false;
                 lines.push(format!("{name}/cid{cid}: team_seeds 还没写"));
                 continue;
+            }
+            // Mode-2 赛前自愈：若因跨区重队导致 16 队瑞士轮坍缩为 15 队，立刻补回第 16 队再走正常重排。
+            if n_slots == 15 {
+                if let Some((dup_tid, new_tid)) =
+                    heal_swiss_dup_15_to_16(ctx, cid, east, &first_day, &gms, &tms)
+                {
+                    done += 1;
+                    n_slots = 16;
+                    all_locked = false;
+                    lines.push(format!(
+                        "{name}/cid{cid}: 自愈瑞士轮重队坍缩 15→16（dup={dup_tid} 补={new_tid}）"
+                    ));
+                }
             }
             todo.push(Todo {
                 name,
@@ -1614,14 +1935,18 @@ pub(crate) fn maybe_write_challengers(ctx: &mut StableServerCtx<'_>) {
                 let regs = table_regions.get_or_insert_with(|| {
                     regions_of(ctx, &t.iter().map(|r| r.team).collect::<Vec<_>>())
                 });
-                let want = challenger_pool(t, &final16, regs, w.east, w.n_slots);
+                let mut want = challenger_pool(t, &final16, regs, w.east, w.n_slots);
+                if want.len() < w.n_slots {
+                    extend_challenger_fallback(ctx, &mut want, &final16, w.east, w.n_slots);
+                }
                 if want.len() < w.n_slots {
                     // 池子不够「本容器队数」⇒ 这一侧不动（宁缺勿滥，写半套会让赛程崩）。
                     all_locked = false;
                     lines.push(format!(
-                        "{}/cid{}: 可选队只有 {} 队，不足 {} ⇒ 跳过",
+                        "{}/cid{}({}): 可选队只有 {} 队，不足 {} ⇒ 跳过",
                         w.name,
                         w.cid,
+                        describe_cup_regions(ctx, w.cid),
                         want.len(),
                         w.n_slots
                     ));
@@ -1631,22 +1956,42 @@ pub(crate) fn maybe_write_challengers(ctx: &mut StableServerCtx<'_>) {
                 if n > 0 {
                     done += 1;
                     all_locked = false; // 下个 tick 复查（可能被引擎开赛时重播种）
-                    lines.push(format!("{}/cid{}: 换 {n} 队（年总积分榜）", w.name, w.cid));
+                    lines.push(format!(
+                        "{}/cid{}({}): 换 {n} 队（年总积分榜）",
+                        w.name,
+                        w.cid,
+                        describe_cup_regions(ctx, w.cid)
+                    ));
                 } else if container_already_has(ctx, w.cid, &want) {
                     // 已经是目标名单 ⇒ 落键收工，别再每帧重算一遍池子。
                     // 只有「确实已经是目标」才落键：容器还没抽签时 `swap_slots_in_order`
                     // 同样返回 0，那不是「已就位」，落键会把一届永久跳过。
-                    lines.push(format!("{}/cid{}: 已是目标名单", w.name, w.cid));
+                    lines.push(format!(
+                        "{}/cid{}({}): 已是目标名单",
+                        w.name,
+                        w.cid,
+                        describe_cup_regions(ctx, w.cid)
+                    ));
                     ctx.save_set_string(&key, CHALLENGER_FIX_VER);
                 } else {
                     all_locked = false;
-                    lines.push(format!("{}/cid{}: 席位与目标名单队数不符⇒不动", w.name, w.cid));
+                    lines.push(format!(
+                        "{}/cid{}({}): 席位与目标名单队数不符⇒不动",
+                        w.name,
+                        w.cid,
+                        describe_cup_regions(ctx, w.cid)
+                    ));
                 }
             }
             Pool::SpringCn { rank, masters_teams } => {
                 if !w.east {
                     // 5 月那届只有 CN 赛区改口径；西区（EU/NA/SA）保持引擎原生。
-                    lines.push(format!("{}/cid{}: 5月西区按引擎原生⇒不动", w.name, w.cid));
+                    lines.push(format!(
+                        "{}/cid{}({}): 5月西区按引擎原生⇒不动",
+                        w.name,
+                        w.cid,
+                        describe_cup_regions(ctx, w.cid)
+                    ));
                     ctx.save_set_string(&key, CHALLENGER_FIX_VER);
                     continue;
                 }
@@ -1657,15 +2002,19 @@ pub(crate) fn maybe_write_challengers(ctx: &mut StableServerCtx<'_>) {
                         done += 1;
                         all_locked = false; // 开打前每个 tick 复查（引擎可能重播种）
                         lines.push(format!(
-                            "{}/cid{}: 换 {n} 个 CN 席位（春季季后赛名次）",
-                            w.name, w.cid
+                            "{}/cid{}({}): 换 {n} 个 CN 席位（春季季后赛名次）",
+                            w.name,
+                            w.cid,
+                            describe_cup_regions(ctx, w.cid)
                         ));
                     }
                     MastersFix::AlreadyOk => {
                         all_locked = false;
                         lines.push(format!(
-                            "{}/cid{}: CN 席位已是春季季后赛名次（待开打复查）",
-                            w.name, w.cid
+                            "{}/cid{}({}): CN 席位已是春季季后赛名次（待开打复查）",
+                            w.name,
+                            w.cid,
+                            describe_cup_regions(ctx, w.cid)
                         ));
                     }
                     MastersFix::NotDrawn => {
@@ -1675,12 +2024,19 @@ pub(crate) fn maybe_write_challengers(ctx: &mut StableServerCtx<'_>) {
                     MastersFix::Mismatch => {
                         all_locked = false;
                         lines.push(format!(
-                            "{}/cid{}: CN 席位/春季名次对不上⇒等下个 tick",
-                            w.name, w.cid
+                            "{}/cid{}({}): CN 席位/春季名次对不上⇒等下个 tick",
+                            w.name,
+                            w.cid,
+                            describe_cup_regions(ctx, w.cid)
                         ));
                     }
                     MastersFix::Locked => {
-                        lines.push(format!("{}/cid{}: 已开打⇒不动", w.name, w.cid));
+                        lines.push(format!(
+                            "{}/cid{}({}): 已开打⇒不动",
+                            w.name,
+                            w.cid,
+                            describe_cup_regions(ctx, w.cid)
+                        ));
                         ctx.save_set_string(&key, CHALLENGER_FIX_VER);
                     }
                 }

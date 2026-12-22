@@ -923,20 +923,29 @@ impl DrawRng {
     }
 }
 
-/// 10 队单循环（9 轮 × 5 场 = 45 场），K甲 在抽签归位后重排赛程用。
+/// 通用单循环赛程生成（Berger 圆桌算法，同时支持偶数队与奇数队）：
+/// - 10 队（偶数）：9 轮 × 5 场 = 45 场；
+/// - 11 队（奇数，自建队 Expansion 模式 K甲）：补 1 轮空槽位 → 11 轮 × 5 场 = 55 场，
+///   每轮 5 场无重队且任意两队恰好交手一次。
 pub(crate) fn rr_all_pairs(teams: &[usize]) -> Vec<(usize, usize)> {
     let n = teams.len();
-    if n < 2 || n % 2 != 0 {
+    if n < 2 {
         return Vec::new();
     }
-    let mut list = teams.to_vec();
+    let mut slots: Vec<Option<usize>> = teams.iter().copied().map(Some).collect();
+    if n % 2 != 0 {
+        slots.push(None);
+    }
+    let m = slots.len();
     let mut out = Vec::with_capacity(n * (n - 1) / 2);
-    for _ in 0..n - 1 {
-        for i in 0..n / 2 {
-            out.push((list[i], list[n - 1 - i]));
+    for _ in 0..m - 1 {
+        for i in 0..m / 2 {
+            if let (Some(a), Some(b)) = (slots[i], slots[m - 1 - i]) {
+                out.push((a, b));
+            }
         }
-        let last = list.pop().unwrap();
-        list.insert(1, last);
+        let last = slots.pop().unwrap();
+        slots.insert(1, last);
     }
     out
 }
@@ -1008,7 +1017,161 @@ pub(crate) fn sync_display_names(ctx: &mut StableServerCtx<'_>) {
     }
 }
 
-/// 找出最新且一场未打、未 finalize 的 K甲（`TACJ2`）容器，供 `maybe_draw_groups` 归位重写。
+/// 同步未开打的 K甲（`TACJ2`）容器积分表与赛程（幂等）：
+/// - 兼容常规 10 队与自建队 Expansion 11 队（修复旧版 `kgl.len() == 10` 写死导致 11 队完全跳过）；
+/// - 严格只收当前属于 K甲（`team_league == Some(kgl_lid)` 且非 S/A/B 席位队、非挂名队）的队伍，
+///   彻底消灭已升入 KPL 的队伍残留在 `TACJ2` 容器中导致 5/4 抽签与 `TACC` 重队、瑞士轮坍缩成 15 队的问题。
+pub(crate) fn sync_unplayed_kgl_comp(ctx: &mut StableServerCtx<'_>) -> bool {
+    let Some(kgl_lid) = league_id_by_name(ctx, "TACJ2") else {
+        return false;
+    };
+    let Some(cid) = unplayed_kgl_comp(ctx, kgl_lid) else {
+        return false;
+    };
+    let mut kgl: Vec<usize> = ctx
+        .record_ids(RecordKindV1::Team)
+        .into_iter()
+        .filter(|&t| {
+            let seat = seat_of(ctx, t);
+            !seat_is_real(seat)
+                && seat != Seat::Filler12
+                && team_league(ctx, t) == Some(kgl_lid)
+        })
+        .collect();
+    kgl.sort_unstable();
+    kgl.dedup();
+    if kgl.len() < 6 {
+        return false;
+    }
+    let kgl_set: HashSet<usize> = kgl.iter().copied().collect();
+    let cur_ids: HashSet<usize> = ctx
+        .record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
+        .map(|j| parse_standings(&j).into_iter().map(|r| r.team).collect())
+        .unwrap_or_default();
+    let mids = comp_mids(ctx, cid).unwrap_or_default();
+    let matches_clean = !mids.is_empty()
+        && mids.iter().all(|&mid| {
+            match (match_team(ctx, mid, "team1"), match_team(ctx, mid, "team2")) {
+                (Some(a), Some(b)) => kgl_set.contains(&a) && kgl_set.contains(&b) && a != b,
+                _ => false,
+            }
+        });
+    if cur_ids == kgl_set && matches_clean {
+        return false;
+    }
+    write_standings_raw(ctx, cid, &kgl);
+    let pairs = rr_all_pairs(&kgl);
+    if !pairs.is_empty() {
+        for (k, &mid) in mids.iter().enumerate() {
+            let (a, b) = if k < pairs.len() {
+                pairs[k]
+            } else {
+                let (x, y) = pairs[(k - pairs.len()) % pairs.len()];
+                (y, x)
+            };
+            set_match_teams(ctx, mid, a, b);
+        }
+    }
+    true
+}
+
+/// 兜底清理已完赛但含跨区重复队的 K甲（`TACJ2`）积分表（兼容旧版 Expansion 存档升级）：
+/// 若某支已升入 KPL（`seat_is_real` 且不属于 K甲）的队仍残留在已完赛的 `TACJ2.standings` 中，
+/// 且不在 `TACJ2.playoffs` 比赛里、移除后（或补入缺席的 K甲 真队后）仍有至少 10 支 K甲 队，
+/// 则将其从 `TACJ2.standings` 剔除，防止 5/4 抽签时与 `TACC` 产生跨区重队导致东部挑战者杯坍缩成 15 队。
+pub(crate) fn sanitize_kgl_standings_overlap(ctx: &mut StableServerCtx<'_>) -> usize {
+    let Some(kgl_lid) = league_id_by_name(ctx, "TACJ2") else {
+        return 0;
+    };
+    let Some(kgl_cid) = seat_kgl_comp(ctx) else {
+        return 0;
+    };
+    let Some(mids) = comp_mids(ctx, kgl_cid) else {
+        return 0;
+    };
+    if mids.is_empty() || mids.iter().any(|&m| !is_played(ctx, m)) {
+        return 0; // 常规赛未完赛：不可动 standings，否则引擎完赛后会重插
+    }
+    let Some(raw) = ctx.record_get_json(RecordKindV1::LeagueCompetition, kgl_cid, "standings") else {
+        return 0;
+    };
+    let Some(JVal::Obj(entries)) = jval_parse(&raw) else {
+        return 0;
+    };
+    let mut po_teams: HashSet<usize> = HashSet::new();
+    for mid in comp_playoff_ids(ctx, kgl_cid).unwrap_or_default() {
+        if let Some(t1) = concrete_team(ctx, mid, "team1") {
+            po_teams.insert(t1);
+        }
+        if let Some(t2) = concrete_team(ctx, mid, "team2") {
+            po_teams.insert(t2);
+        }
+    }
+    let mut kept: Vec<(usize, JVal)> = Vec::with_capacity(entries.len());
+    let mut removed = 0usize;
+    for (k, v) in entries {
+        let Ok(tid) = k.parse::<usize>() else {
+            continue;
+        };
+        let is_sab_overlap = seat_is_real(seat_of(ctx, tid))
+            && team_league(ctx, tid) != Some(kgl_lid)
+            && !po_teams.contains(&tid);
+        if is_sab_overlap {
+            removed += 1;
+            continue;
+        }
+        kept.push((tid, v));
+    }
+    if removed == 0 {
+        return 0;
+    }
+    // 尽量补齐缺席的真实 K甲 队至至少 10 队，避免削薄 region 5 队伍池。
+    let mut present: HashSet<usize> = kept.iter().map(|(t, _)| *t).collect();
+    if kept.len() < 10 {
+        let mut extra_kgl: Vec<usize> = ctx
+            .record_ids(RecordKindV1::Team)
+            .into_iter()
+            .filter(|&t| {
+                !present.contains(&t)
+                    && team_league(ctx, t) == Some(kgl_lid)
+                    && !seat_is_real(seat_of(ctx, t))
+                    && seat_of(ctx, t) != Seat::Filler12
+            })
+            .collect();
+        extra_kgl.sort_unstable();
+        for t in extra_kgl {
+            if kept.len() >= 10 {
+                break;
+            }
+            present.insert(t);
+            kept.push((
+                t,
+                JVal::Obj(vec![
+                    ("assist".into(), JVal::Int(0)),
+                    ("death".into(), JVal::Int(0)),
+                    ("kill".into(), JVal::Int(0)),
+                    ("lose".into(), JVal::Int(9)),
+                    ("set_lose".into(), JVal::Int(27)),
+                    ("set_win".into(), JVal::Int(0)),
+                    ("win".into(), JVal::Int(0)),
+                ]),
+            ));
+        }
+    }
+    if kept.len() < 10 {
+        return 0;
+    }
+    kept.sort_by_key(|(t, _)| *t);
+    let out = jval_to_string(&JVal::Obj(
+        kept.into_iter().map(|(t, v)| (t.to_string(), v)).collect(),
+    ));
+    if out != raw.trim() {
+        rec_set_json(ctx, RecordKindV1::LeagueCompetition, kgl_cid, "standings", &out);
+    }
+    removed
+}
+
+/// 找出最新且一场未打、未 finalize 的 K甲（`TACJ2`）容器，供 `sync_unplayed_kgl_comp` / `maybe_draw_groups` 归位重写。
 ///
 /// 结合 `comp_league_name == "TACJ2"` 与活体 `Team.league_id` 多数投票，避免夏季抽签时
 /// `League.competitions` 滞后指向春季容器导致覆盖春季历史积分或漏掉夏季 K甲。
@@ -1021,7 +1184,7 @@ pub(crate) fn unplayed_kgl_comp(ctx: &StableServerCtx<'_>, kgl_lid: usize) -> Op
         let Some(mids) = comp_mids(ctx, cid) else {
             continue;
         };
-        if mids.len() < 45 || mids[..45].iter().any(|&m| is_played(ctx, m)) {
+        if mids.len() < 45 || mids.iter().any(|&m| match_has_any_set(ctx, m)) {
             continue;
         }
         let by_name = comp_league_name(ctx, cid).as_deref() == Some("TACJ2");
@@ -1165,36 +1328,8 @@ pub(crate) fn maybe_draw_groups(ctx: &mut StableServerCtx<'_>) {
         }
     }
 
-    // ③ K甲 的 standings / 赛程也按归位后的 10 队重写（若发生过升降级或席位赛换队，原
-    //    competition 里可能混进已晋级队/漏掉降级队）。
-    //    ⚠️ 绝不用 `cn_d1_competitions` + `break`：夏季抽签时春季 K甲 可能仍未 finalize 并排在前面，
-    //    直接取第一个会篡改春季 K甲 历史积分表并漏掉新赛季 K甲。改用活体扫描 `unplayed_kgl_comp`，
-    //    只选最新且前 45 场一场未打的未 finalize K甲 容器。
-    if let Some(kgl_lid) = kgl_lid {
-        if let Some(cid) = unplayed_kgl_comp(ctx, kgl_lid) {
-            let mut kgl: Vec<usize> = ctx
-                .record_ids(RecordKindV1::Team)
-                .into_iter()
-                .filter(|&t| {
-                    let seat = seat_of(ctx, t);
-                    !seat_is_real(seat)
-                        && seat != Seat::Filler12
-                        && team_league(ctx, t) == Some(kgl_lid)
-                })
-                .collect();
-            kgl.sort_unstable();
-            if kgl.len() == 10 {
-                write_standings_raw(ctx, cid, &kgl);
-                if let Some(m) = comp_mids(ctx, cid) {
-                    for (k, &(a, b)) in rr_all_pairs(&kgl).iter().enumerate().take(45) {
-                        if k < m.len() {
-                            set_match_teams(ctx, m[k], a, b);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // ③ K甲 的 standings / 赛程也按归位后的真实 K甲 队重写（同时兼容 10 队与自建队 Expansion 11 队）。
+    sync_unplayed_kgl_comp(ctx);
 
     // ④ 第一轮显示名 + 新闻（全体 18 真队）。
     set_round1_display(ctx);

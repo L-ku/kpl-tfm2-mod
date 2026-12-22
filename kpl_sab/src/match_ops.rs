@@ -156,10 +156,42 @@ pub(crate) fn cn_d1_competitions(ctx: &StableServerCtx<'_>) -> Vec<usize> {
     cn_d1_comps(ctx, false)
 }
 
+/// 纯逻辑：计算某联赛是否需要从双循环/超额赛程裁成单循环。
+///
+/// 返回 `Some(target_matches)` 表示应裁至 `target_matches` 场；`None` 表示无需裁切（幂等）：
+/// - 正常偶/奇数队双循环（如 10 队 90 场 → 45 场、11 队 110 场 → 55 场）；
+/// - 0.8.0 自建队 Expansion 模式（11 队 K甲）：引擎按原版 18 轮日历生成 `90` 场（而非 `11*10=110`），
+///   旧版 `ids.len() != double_rr` 会漏裁导致 K甲 拖到 4 月下旬打不完常规赛；此处识别
+///   `n > 10 && match_count == 90 && single_rr < 90` 并裁至完整单循环 `single_rr`（11 队 = 55 场）。
+pub(crate) fn single_rr_target(n: usize, match_count: usize) -> Option<usize> {
+    if n < 2 || match_count <= 45 {
+        return None;
+    }
+    let single_rr = n * (n - 1) / 2;
+    let double_rr = n * (n - 1);
+    if match_count == double_rr {
+        Some(single_rr)
+    } else if n > 10 && match_count == 90 && single_rr < match_count {
+        Some(single_rr)
+    } else {
+        None
+    }
+}
+
+/// 纯逻辑：单循环所需轮数（偶数队 `n - 1` 轮，如 10 队 = 9 轮；奇数队加轮空槽位需 `n` 轮，如 11 队 = 11 轮）。
+pub(crate) fn single_rr_rounds(n: usize) -> usize {
+    if n < 2 {
+        0
+    } else if n % 2 == 0 {
+        n - 1
+    } else {
+        n
+    }
+}
+
 /// 单循环：把 LeagueCompetition 的 matches 从双循环砍成单循环（前 N*(N-1)/2 场）。
-/// 10 队联赛双循环 90 场 → 45 场（9 轮）。
-/// 幂等：只在 matches 仍长于单循环时砍，否则跳过。旧版是「每次砍半」，
-/// on_server_start + 多次 SeasonRollover 反复触发 → 90→45→22→11→5→2，赛季只剩两场。
+/// 10 队联赛双循环 90 场 → 45 场（9 轮）；11 队自建队 K甲 90/110 场 → 55 场（11 轮）。
+/// 幂等：只在 matches 仍满足双循环或 11 队 90 场截断形态时裁切，否则跳过。
 pub(crate) fn make_single_rr(ctx: &mut StableServerCtx<'_>) {
     let mut max_rounds = 0usize;
     for cid in ctx.record_ids(RecordKindV1::LeagueCompetition) {
@@ -170,10 +202,8 @@ pub(crate) fn make_single_rr(ctx: &mut StableServerCtx<'_>) {
         if ids.is_empty() {
             continue;
         }
-        // 队伍数 N = standings 的键数（正常 10 队 → 10）。
-        // ⚠️ SAB 的积分表会被 mod 缩成 6 真队，此时 N=6，不能再按 N 算单循环
-        // （6 队只有 15 场，会把 45 场砍成 15 场）。改成「只有长度正好等于
-        // N*(N-1) 的双循环才裁」，且裁到一半（90 → 45）；已经是 45/49 的跳过。
+        // 队伍数 N = standings 的键数（正常 10 队 → 10，自建队 K甲 → 11）。
+        // ⚠️ SAB 的积分表会被 mod 缩成 6 真队，此时 N=6，不能按 N=6 裁 45 场（见 single_rr_target）。
         let n = ctx
             .record_get_json(RecordKindV1::LeagueCompetition, cid, "standings")
             .map(|s| parse_standings(&s).len())
@@ -181,12 +211,10 @@ pub(crate) fn make_single_rr(ctx: &mut StableServerCtx<'_>) {
         if n < 2 {
             continue;
         }
-        max_rounds = max_rounds.max(n - 1); // 10 队 → 9 轮
-        let double_rr = n * (n - 1);
-        if ids.len() != double_rr || ids.len() <= 45 {
-            continue; // 已是单循环（45）/ 附加卡位赛（>45）或不是双循环：不动
-        }
-        let single_rr = ids.len() / 2;
+        max_rounds = max_rounds.max(single_rr_rounds(n)); // 10 队 → 9 轮，11 队 → 11 轮
+        let Some(single_rr) = single_rr_target(n, ids.len()) else {
+            continue; // 已是单循环（45/55）/ 附加卡位赛（49）或不是双循环：不动
+        };
         let json = format!(
             "[{}]",
             ids[..single_rr].iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
@@ -200,8 +228,8 @@ pub(crate) fn make_single_rr(ctx: &mut StableServerCtx<'_>) {
         }
     }
     if max_rounds >= 2 {
-        // 全局 YearSchedule 是所有 10 队联赛共用的：SAB 的积分表被缩成 6 队后
-        // 不能再从它推轮数（否则会把全局日历裁到 5 轮）。固定按 10 队 = 9 轮。
+        // 全局 YearSchedule 是所有联赛共用的：SAB 缩成 6 队后不能裁到 5 轮，
+        // 正常 10 队固定 9 轮，存在 11 队自建队 K甲 时自动保留 11 轮。
         trim_year_schedule(ctx, max_rounds.max(9));
     }
     heal_orphan_dates(ctx);
